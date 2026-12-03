@@ -1,18 +1,49 @@
-.env
-*.o
-*.bin
-*.asmbin
-*.gguf
-*.safetensors
-*.ckpt
-*.iso
-*.r1m
-*.sqlite*
+# Binários e artefatos de compilação Windows / Linux
 build/
-runs/
+build_win64/
+*.exe
+*.dll
+*.obj
+*.o
+*.lib
+*.exp
+*.elf
+*.bin
+*.iso
+
+# Modelos e pesos (mantém apenas a pasta vazia se quiser)
 models/
-data/
-checkpoints/
-.venv/
+*.asmbin
+*.safetensors
+*.gguf
+*.pt
+*.pth
+
+# Python
 __pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Arquivos temporários, logs e backups de editor
+temp*.txt
+_ping.txt
+files.txt
+*.un~
+*~
+*.swp
+*.swo
 *.log
+*.tmp
+
+# Arquivos acidentais de 0 bytes criados por redirecionamento
+1.7B
+python
+
+# IDEs e configurações locais
+.vscode/
+.idea/
+.opencode/
