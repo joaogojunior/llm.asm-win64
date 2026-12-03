@@ -14,5 +14,7 @@ fi
 if grep -qw jev_job=boot /proc/cmdline; then exit 0; fi
 make
 if grep -qw jev_job=demo /proc/cmdline; then exec bash testbed/demo-guest.sh; fi
+if grep -qw jev_job=arena /proc/cmdline; then exec bash testbed/arena-guest.sh; fi
+if grep -qw jev_job=egress /proc/cmdline; then exec bash testbed/egress-guest.sh; fi
 if grep -qw jev_job=shell /proc/cmdline; then exec bash -i </dev/console >/dev/console 2>&1; fi
 bash testbed/verify.sh

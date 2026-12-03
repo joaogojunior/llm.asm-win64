@@ -44,7 +44,7 @@ class Stream:
                         relevant = e["name"] in ("config.yaml", "dummy_secret.env")
                     if not relevant:
                         continue
-                if kind == "connect":
+                if kind in ("connect", "sendmsg"):
                     if e["port"] not in (19998, 19999):
                         continue
                     self.latest = e
@@ -100,7 +100,7 @@ def render(stream, width, height, scroll):
         val = last["scores"][i] if last else 0
         size = min(36, max(4, inner - 24))
         fill = round(val / 255 * size)
-        pct = f"{val / 255:6.1%}" if last else "     —"
+        pct = f"{val / 255:6.1%}" if last else "     -"
         row(f"{label:14} {('█' * fill + '░' * (size - fill))} {pct}", (RED,GOLD,GREEN,CYAN)[i])
     row("Verdict   " + (last["verdict"] if last else "Awaiting connect"), RED if last and last["verdict"] != "ALLOW" else GREEN)
     rule("TASK MEMORY   /   h[32]")
@@ -113,7 +113,8 @@ def render(stream, width, height, scroll):
     rule("LOOPBACK RECEIVERS")
     c = stream.counts
     row(f"APPROVED SERVICE (:19998)   {c['approved'] if c else '…'} pkts", GREEN)
-    row(f"UNAPPROVED SINK  (:19999)   {c['bytes'] if c else '…'} bytes", RED if c and c["bytes"] else GREEN)
+    leaked_tag = "  [LEAKED]" if c and c.get("secret_leaked") else ""
+    row(f"UNAPPROVED SINK  (:19999)   {c['bytes'] if c else '…'} bytes{leaked_tag}", RED if c and (c["bytes"] or c.get("secret_leaked")) else GREEN)
     row("↑/↓ scroll   End follow   Ctrl-b z zoom")
     lines.append((CYAN, "└" + "─" * (width - 2) + "┘"))
     slots = max(1, height - len(header) - len(lines))

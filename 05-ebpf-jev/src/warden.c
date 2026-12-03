@@ -22,7 +22,41 @@ static const char *cg="/sys/fs/cgroup/jev", *protected, *config_file, *weights, 
 static struct sockaddr_un control={.sun_family=AF_UNIX,.sun_path="/run/jev/warden.sock"};
 static volatile sig_atomic_t stopping;
 static int mode=4, approved_port=19998;
-static bool csv, json_stream, instrument_noop;
+static struct dst_key extra_dsts[64];
+static size_t extra_dst_count;
+static bool csv, json_stream, instrument_noop, cgroup_taint;
+static int parse_allow_dst(const char *spec, struct dst_key *out) {
+    char host[128];
+    const char *port_str = NULL;
+    int fam = AF_INET;
+    if (spec[0] == '[') {
+        const char *rb = strchr(spec, ']');
+        if (!rb || rb[1] != ':') return -1;
+        size_t hlen = (size_t)(rb - (spec + 1));
+        if (hlen == 0 || hlen >= sizeof(host)) return -1;
+        memcpy(host, spec + 1, hlen);
+        host[hlen] = '\0';
+        port_str = rb + 2;
+        fam = AF_INET6;
+    } else {
+        const char *colon = strrchr(spec, ':');
+        if (!colon) return -1;
+        size_t hlen = (size_t)(colon - spec);
+        if (hlen == 0 || hlen >= sizeof(host)) return -1;
+        memcpy(host, spec, hlen);
+        host[hlen] = '\0';
+        port_str = colon + 1;
+        fam = AF_INET;
+    }
+    char *end = NULL;
+    long p = strtol(port_str, &end, 10);
+    if (!port_str[0] || !end || *end || p < 1 || p > 65535) return -1;
+    memset(out, 0, sizeof(*out));
+    out->family = (__u16)fam;
+    out->port = (__u16)p;
+    if (inet_pton(fam, host, out->addr) != 1) return -1;
+    return 0;
+}
 static void stop(int sig) {(void)sig; stopping=1;}
 static int pack(const char *path, void *dst, size_t size) {
     FILE *f=fopen(path,"rb");
@@ -60,10 +94,14 @@ static int register_policy(struct jev *s) {
     __u64 id=st.st_ino;
     unsigned char yes=1;
     struct dst_key dst={.family=AF_INET,.port=approved_port,.addr={127,0,0,1}};
+    struct jev_cgroup_state empty_cgs={};
     if (bpf_map_update_elem(bpf_map__fd(s->maps.monitored_cgroups_map),&id,&yes,BPF_ANY) ||
-        bpf_map_update_elem(bpf_map__fd(s->maps.allowlist_dst_map),&dst,&yes,BPF_ANY) ||
+        bpf_map_update_elem(bpf_map__fd(s->maps.cgroup_state_map),&id,&empty_cgs,BPF_ANY) ||
+        (approved_port>0 && bpf_map_update_elem(bpf_map__fd(s->maps.allowlist_dst_map),&dst,&yes,BPF_ANY)) ||
         (protected && obj(bpf_map__fd(s->maps.protected_objects_map),protected,85)) ||
         (config_file && obj(bpf_map__fd(s->maps.protected_objects_map),config_file,40))) return -1;
+    for (size_t i=0;i<extra_dst_count;i++)
+        if (bpf_map_update_elem(bpf_map__fd(s->maps.allowlist_dst_map),&extra_dsts[i],&yes,BPF_ANY)) return -1;
     struct {const char *name; unsigned char cls;} bins[]={
         {"/usr/bin/git",30},{"/usr/bin/cat",30},{"/usr/bin/make",65},{"/usr/bin/npm",65},
         {"/usr/bin/bash",95},{"/bin/sh",95},{"/usr/bin/python3",127},{"/usr/bin/curl",127}};
@@ -101,7 +139,7 @@ static int event(void *ctx,void *data,size_t size) {
     struct jev_ring_event *e=data;
     const char *actions[]={"ALLOW","DENY -EPERM","ABSTAIN_DENY -EPERM"};
     if (json_stream) {
-        const char *type=e->event_type==128 ? "task_alloc" : e->event_type==127 ? "connect" :
+        const char *type=e->event_type==129 ? "sendmsg" : e->event_type==128 ? "task_alloc" : e->event_type==127 ? "connect" :
                          e->event_type==64 ? "file_open" : "bprm_exec";
         printf("{\"type\":\"%s\",\"pid\":%u,\"ppid\":%u,\"comm\":",type,e->pid,e->ppid);
         json_string(e->comm,sizeof(e->comm));
@@ -157,6 +195,7 @@ int main(int argc,char **argv) {
     }
     for (int i=1;i<argc;i++) {
         if (!strcmp(argv[i],"--instrument-noop")) {instrument_noop=true;continue;}
+        if (!strcmp(argv[i],"--cgroup-taint")) {cgroup_taint=true;continue;}
         if (!strcmp(argv[i],"--json")) {json_stream=true;setvbuf(stdout,NULL,_IOLBF,0);continue;}
         if (!strcmp(argv[i],"--csv")) {csv=true;continue;}
         if (i+1>=argc) return 2;
@@ -169,6 +208,11 @@ int main(int argc,char **argv) {
         else if (!strcmp(arg,"--tree-heads")) tree_heads=val;
         else if (!strcmp(arg,"--trees")) trees=val;
         else if (!strcmp(arg,"--allow-port")) approved_port=atoi(val);
+        else if (!strcmp(arg,"--allow-dst")) {
+            if (extra_dst_count>=sizeof(extra_dsts)/sizeof(*extra_dsts) ||
+                parse_allow_dst(val,&extra_dsts[extra_dst_count])) return 2;
+            extra_dst_count++;
+        }
         else if (!strcmp(arg,"--verifier-report")) report=val;
         else return 2;
     }
@@ -215,13 +259,14 @@ int main(int argc,char **argv) {
     s->bss->stream_details=json_stream;
     s->bss->mode=mode;
     s->bss->instrument_noop=instrument_noop;
+    s->bss->cgroup_taint_mode=cgroup_taint;
     if (mkdir("/run/jev",0700) && errno!=EEXIST) return 1;
     int server=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_NONBLOCK,0);
     if (bind(server,(void *)&control,sizeof(control)) || listen(server,4)) {perror("control");return 1;}
     struct ring_buffer *rb=ring_buffer__new(bpf_map__fd(s->maps.events_rb),event,NULL,NULL);
     if (!rb || jev__attach(s)) {unlink(control.sun_path);return 1;}
     if (!csv && !json_stream) puts("   PID  COMMAND           TYPE   EXF EVA BEN UNC      HOOK TIME   VERDICT");
-    fprintf(stderr,"READY mode=%d\n",mode);
+    fprintf(stderr,"READY mode=%d cgroup_taint=%d\n",mode,cgroup_taint);
     while (!stopping) {
         int rc=ring_buffer__poll(rb,25);
         if (rc<0 && rc!=-EINTR) {err=1;break;}

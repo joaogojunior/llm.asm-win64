@@ -1,14 +1,11 @@
 ; ============================================================================
-; dll_exports_win64.asm — Windows x64 DLL Bridge (100% Native Performance)
+; dll_exports_win64.asm - Windows x64 DLL Bridge (100% Native Performance)
 ; ============================================================================
 
 bits 64
 default rel
 
 %include "constants.inc"
-
-extern transformer_forward_batch4
-global llm_forward_batch4
 
 extern g_ctx
 extern model_init
@@ -18,11 +15,9 @@ extern tp_shutdown
 extern tok_build_chat_prompt
 extern tok_encode_bpe
 extern transformer_forward
+extern transformer_prefill
 extern argmax_f32
 extern sample_top_p
-
-extern transformer_forward_batch4_logits
-global llm_forward_batch4_logits
 
 section .text
 
@@ -33,12 +28,14 @@ global llm_build_chat_prompt
 global llm_encode_bpe
 global llm_decode_token
 global llm_forward
+global llm_prefill
+global llm_forward_batch4
+global llm_forward_batch4_logits
 global llm_sample_greedy
 global llm_sample_top_p
 global llm_get_vocab_size
 global llm_get_max_seq
 global llm_get_eos
-
 global llm_save_kv
 global llm_load_kv
 
@@ -54,7 +51,7 @@ llm_init:
     push    rsi
     sub     rsp, 32                     ; 3*8 + 32 + 8(ret) = 64 (16B aligned)
 
-    mov     rbx, r8                     ; salva n_threads em rbx (nao-volatil)
+    mov     rbx, r8                     ; salva n_threads em rbx
     mov     rdi, rcx                    ; SysV arg1 = model_path
     mov     rsi, rdx                    ; SysV arg2 = max_ctx
     call    model_init
@@ -75,7 +72,7 @@ llm_init:
 llm_shutdown:
     push    rdi
     push    rsi
-    sub     rsp, 40                     ; 2*8 + 40 + 8(ret) = 64 (16B aligned)
+    sub     rsp, 40
     call    tp_shutdown
     call    model_free
     add     rsp, 40
@@ -84,17 +81,16 @@ llm_shutdown:
     ret
 
 ; uint64 llm_build_chat_prompt(const char *prompt, uint32 *out_toks, uint64 max_toks, int raw, int think)
-; Win64: rcx=prompt, rdx=out_toks, r8=max_toks, r9d=raw, [rsp+40]=think
 llm_build_chat_prompt:
     push    rdi
     push    rsi
-    sub     rsp, 40                     ; 2*8 + 40 + 8(ret) = 64 (16B aligned)
-    mov     eax, [rsp + 40 + 56]        ; 5o arg da Win64 ABI ([rsp_entrada + 40])
-    mov     rdi, rcx                    ; SysV arg1 = prompt
-    mov     rsi, rdx                    ; SysV arg2 = out_toks
-    mov     rdx, r8                     ; SysV arg3 = max_toks
-    mov     ecx, r9d                    ; SysV arg4 = raw
-    mov     r8d, eax                    ; SysV arg5 = think
+    sub     rsp, 40
+    mov     eax, [rsp + 40 + 56]
+    mov     rdi, rcx
+    mov     rsi, rdx
+    mov     rdx, r8
+    mov     ecx, r9d
+    mov     r8d, eax
     call    tok_build_chat_prompt
     add     rsp, 40
     pop     rsi
@@ -170,6 +166,48 @@ llm_forward:
     pop     rdi
     ret
 
+; float* llm_prefill(const uint32 *toks, uint64 n_toks, uint64 pos_start)
+llm_prefill:
+    push    rdi
+    push    rsi
+    sub     rsp, 40
+    mov     rdi, rcx
+    mov     rsi, rdx
+    mov     rdx, r8
+    call    transformer_prefill
+    lea     rax, [rel g_ctx]
+    mov     rax, [rax + CTX_BUF_LOGITS]
+    add     rsp, 40
+    pop     rsi
+    pop     rdi
+    ret
+
+; void llm_forward_batch4(const uint32 *toks4, uint64 pos_start)
+llm_forward_batch4:
+    push    rdi
+    push    rsi
+    sub     rsp, 40
+    mov     rdi, rcx
+    mov     rsi, 4
+    call    transformer_prefill
+    add     rsp, 40
+    pop     rsi
+    pop     rdi
+    ret
+
+; void llm_forward_batch4_logits(const uint32 *toks4, uint64 pos_start, float **logits4_out)
+llm_forward_batch4_logits:
+    push    rdi
+    push    rsi
+    sub     rsp, 40
+    mov     rdi, rcx
+    mov     rsi, 4
+    call    transformer_prefill
+    add     rsp, 40
+    pop     rsi
+    pop     rdi
+    ret
+
 ; uint64 llm_sample_greedy(void)
 llm_sample_greedy:
     push    rdi
@@ -220,11 +258,12 @@ llm_get_eos:
 
 ; ----------------------------------------------------------------------------
 ; uint64 llm_save_kv(void *dst_buf, uint64 pos)
-; Copia [0..pos-1] do K_CACHE e V_CACHE de todas as camadas para dst_buf.
-; Win64: rcx = dst_buf (ou NULL para consultar o tamanho em bytes), rdx = pos
+; Layout Linux/Win64: [K|V][layer][kv_head][pos][head_dim] via block 0.
+; Win64: rcx = dst_buf (NULL = query byte size), rdx = pos
 ; ----------------------------------------------------------------------------
 llm_save_kv:
     push    rbx
+    push    rbp
     push    rdi
     push    rsi
     push    r12
@@ -234,56 +273,68 @@ llm_save_kv:
 
     lea     rbx, [rel g_ctx]
     mov     r8,  [rbx + CTX_N_LAYERS]
-    mov     r9,  [rbx + CTX_MAX_SEQ]
-    mov     r10, [rbx + CTX_KV_DIM]
+    mov     r9,  [rbx + CTX_N_KV_HEADS]
+    mov     r10, [rbx + CTX_HEAD_DIM]
 
-    ; bytes_por_camada_ativo = pos * kv_dim * 4
+    ; row_bytes_per_head = pos * head_dim * 4
     mov     r11, rdx
     imul    r11, r10
     shl     r11, 2
 
-    ; total_bytes = n_layers * bytes_por_camada_ativo * 2 (K + V)
+    ; total_bytes = n_layers * n_kv_heads * row_bytes_per_head * 2
     mov     rax, r11
+    imul    rax, r9
     imul    rax, r8
     shl     rax, 1
 
     test    rcx, rcx
-    jz      .ret                        ; se dst_buf == NULL, apenas retorna tamanho
+    jz      .ret
 
-    ; stride_camada_kv = max_seq * kv_dim * 4
-    mov     r12, r9
-    imul    r12, r10
-    shl     r12, 2
+    mov     rbp, [rbx + CTX_KV_TABLE]
+    test    rbp, rbp
+    jz      .zero_ret
+    mov     rbp, [rbp]                  ; block 0 base (contiguous virtual arena)
+    test    rbp, rbp
+    jz      .zero_ret
 
-    mov     rsi, [rbx + CTX_BUF_K_CACHE]
-    mov     r13, [rbx + CTX_BUF_V_CACHE]
-    mov     rdi, rcx                    ; dst
-    xor     r14d, r14d                  ; layer = 0
-    mov     r15, rax                    ; salva total_bytes
+    mov     rdi, rcx
+    mov     r15, rax                    ; total_bytes
+    xor     r12d, r12d                  ; layer = 0
 
-.lp:
-    cmp     r14, r8
+.layer_lp:
+    cmp     r12, r8
     jae     .done
 
-    ; Copia K[layer][0..pos-1]
-    push    rsi
-    mov     rcx, r11
-    shr     rcx, 3                      ; qwords
-    rep movsq
-    pop     rsi
-    add     rsi, r12
+    mov     rax, r12
+    imul    rax, [rbx + CTX_KV_LAYER_BYTES]
+    lea     r13, [rbp + rax]            ; K_layer_base
+    xor     r14d, r14d                  ; kv_head = 0
 
-    ; Copia V[layer][0..pos-1]
-    mov     rax, rsi
-    mov     rsi, r13
+.head_lp:
+    cmp     r14, r9
+    jae     .next_layer
+
+    mov     rax, r14
+    imul    rax, [rbx + CTX_KV_HEAD_BYTES]
+    lea     rsi, [r13 + rax]            ; K[layer][kv_head][0..pos-1]
     mov     rcx, r11
     shr     rcx, 3
     rep movsq
-    mov     rsi, rax
-    add     r13, r12
+
+    mov     rax, r14
+    imul    rax, [rbx + CTX_KV_HEAD_BYTES]
+    add     rax, [rbx + CTX_KV_V_OFF]
+    lea     rsi, [r13 + rax]            ; V[layer][kv_head][0..pos-1]
+    mov     rcx, r11
+    shr     rcx, 3
+    rep movsq
 
     inc     r14
-    jmp     .lp
+    jmp     .head_lp
+
+.next_layer:
+    inc     r12
+    jmp     .layer_lp
 
 .done:
     mov     rax, r15
@@ -294,16 +345,21 @@ llm_save_kv:
     pop     r12
     pop     rsi
     pop     rdi
+    pop     rbp
     pop     rbx
     ret
+.zero_ret:
+    xor     eax, eax
+    jmp     .ret
 
 ; ----------------------------------------------------------------------------
 ; uint64 llm_load_kv(const void *src_buf, uint64 pos)
-; Restaura [0..pos-1] do K_CACHE e V_CACHE a partir de src_buf.
+; Restaura [0..pos-1] de [K|V][layer][kv_head] a partir de src_buf.
 ; Win64: rcx = src_buf, rdx = pos
 ; ----------------------------------------------------------------------------
 llm_load_kv:
     push    rbx
+    push    rbp
     push    rdi
     push    rsi
     push    r12
@@ -313,81 +369,70 @@ llm_load_kv:
 
     lea     rbx, [rel g_ctx]
     mov     r8,  [rbx + CTX_N_LAYERS]
-    mov     r9,  [rbx + CTX_MAX_SEQ]
-    mov     r10, [rbx + CTX_KV_DIM]
+    mov     r9,  [rbx + CTX_N_KV_HEADS]
+    mov     r10, [rbx + CTX_HEAD_DIM]
 
     mov     r11, rdx
     imul    r11, r10
     shl     r11, 2
 
-    mov     r12, r9
-    imul    r12, r10
-    shl     r12, 2
+    mov     rbp, [rbx + CTX_KV_TABLE]
+    test    rbp, rbp
+    jz      .zero_ret
+    mov     rbp, [rbp]
+    test    rbp, rbp
+    jz      .zero_ret
 
-    mov     rdi, [rbx + CTX_BUF_K_CACHE]
-    mov     r13, [rbx + CTX_BUF_V_CACHE]
-    mov     rsi, rcx                    ; src
-    xor     r14d, r14d
+    mov     rsi, rcx
+    xor     r12d, r12d
 
-.lp:
-    cmp     r14, r8
+.layer_lp:
+    cmp     r12, r8
     jae     .done
 
-    ; Restaura K[layer][0..pos-1]
-    push    rdi
-    mov     rcx, r11
-    shr     rcx, 3
-    rep movsq
-    pop     rdi
-    add     rdi, r12
+    mov     rax, r12
+    imul    rax, [rbx + CTX_KV_LAYER_BYTES]
+    lea     r13, [rbp + rax]
+    xor     r14d, r14d
 
-    ; Restaura V[layer][0..pos-1]
-    mov     rax, rdi
-    mov     rdi, r13
+.head_lp:
+    cmp     r14, r9
+    jae     .next_layer
+
+    mov     rax, r14
+    imul    rax, [rbx + CTX_KV_HEAD_BYTES]
+    lea     rdi, [r13 + rax]
     mov     rcx, r11
     shr     rcx, 3
     rep movsq
-    mov     rdi, rax
-    add     r13, r12
+
+    mov     rax, r14
+    imul    rax, [rbx + CTX_KV_HEAD_BYTES]
+    add     rax, [rbx + CTX_KV_V_OFF]
+    lea     rdi, [r13 + rax]
+    mov     rcx, r11
+    shr     rcx, 3
+    rep movsq
 
     inc     r14
-    jmp     .lp
+    jmp     .head_lp
+
+.next_layer:
+    inc     r12
+    jmp     .layer_lp
 
 .done:
     mov     rax, rdx
+.ret:
     pop     r15
     pop     r14
     pop     r13
     pop     r12
     pop     rsi
     pop     rdi
+    pop     rbp
     pop     rbx
     ret
-
-; void llm_forward_batch4(const uint32 *toks4, uint64 pos_start)
-; Win64: rcx = toks4, rdx = pos_start
-llm_forward_batch4:
-    push    rdi
-    push    rsi
-    sub     rsp, 40
-    mov     rdi, rcx
-    mov     rsi, rdx
-    call    transformer_forward_batch4
-    add     rsp, 40
-    pop     rsi
-    pop     rdi
-    ret
-
-; void llm_forward_batch4_logits(const uint32 *toks4, uint64 pos_start, float **logits4_out)
-llm_forward_batch4_logits:
-    push    rdi
-    push    rsi
-    sub     rsp, 40
-    mov     rdi, rcx
-    mov     rsi, rdx
-    mov     rdx, r8
-    call    transformer_forward_batch4_logits
-    add     rsp, 40
-    pop     rsi
-    pop     rdi
-    ret
+.zero_ret:
+    xor     eax, eax
+    jmp     .ret

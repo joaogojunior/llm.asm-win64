@@ -1,5 +1,5 @@
 ; ============================================================================
-; threads_win64.asm — Zero-libc Win32 CreateThread + WaitOnAddress thread pool
+; threads_win64.asm - Zero-libc Win32 CreateThread + WaitOnAddress thread pool
 ; ============================================================================
 
 bits 64
@@ -7,7 +7,7 @@ default rel
 
 %include "constants.inc"
 
-%ifndef FAST_Q8	
+%ifndef FAST_Q8
 %define FAST_Q8 1
 %endif
 
@@ -19,12 +19,11 @@ extern CloseHandle
 extern WaitOnAddress
 extern WakeByAddressAll
 
-extern matmul_q8_0_range
+extern matmul_q8_0_range_any
 %if FAST_Q8
 extern quantize_x_q8_0
 extern gqa_attn_range
-extern quantize_x_q8_0_batch4
-extern matmul_q8_0_batch4_range
+extern q8b_n
 %endif
 
 section .text
@@ -34,7 +33,6 @@ global tp_shutdown
 global tp_matmul_q8_0
 %if FAST_Q8
 global tp_gqa_attn
-global tp_matmul_q8_0_batch4
 %endif
 
 ; ----------------------------------------------------------------------------
@@ -211,21 +209,12 @@ tp_init:
 %if FAST_Q8
     test    rcx, rcx
     jz      .run_attn
-    cmp     qword [rel tp_x], 0
-    je      .run_b4
 %endif
     mov     r8, r14
     mov     r9, r15
-    call    matmul_q8_0_range
+    call    matmul_q8_0_range_any
     jmp     .job_done
 %if FAST_Q8
-.run_b4:
-	mov 	rsi, [rel tp_out]
-    mov     rdx, [rel tp_K]
-    mov     rcx, r14
-    mov     r8, r15
-    call    matmul_q8_0_batch4_range
-    jmp     .job_done
 .run_attn:
     mov     rcx, r14
     mov     r8, r15
@@ -265,10 +254,11 @@ tp_shutdown:
 
 ; ----------------------------------------------------------------------------
 ; void tp_matmul_q8_0(...) & tp_gqa_attn(...)
-; Identical to threads.asm, replacing SYS_futex wake with WakeByAddressAll
 ; ----------------------------------------------------------------------------
 tp_matmul_q8_0:
 %if FAST_Q8
+    cmp     qword [rel q8b_n], 0         ; batched: activations already quantized
+    jne     .quant_done
     push    rdi
     push    rsi
     push    rdx
@@ -282,6 +272,7 @@ tp_matmul_q8_0:
     pop     rdx
     pop     rsi
     pop     rdi
+.quant_done:
 %endif
     mov     rax, [rel tp_n_threads]
     cmp     rax, 1
@@ -334,7 +325,7 @@ tp_matmul_q8_0:
 %endif
     xor     r8d, r8d
     mov     r9, rax
-    call    matmul_q8_0_range
+    call    matmul_q8_0_range_any
     jmp     .wait_workers
 %if FAST_Q8
 .main_attn:
@@ -373,104 +364,9 @@ tp_matmul_q8_0:
     mov     r9, rcx
     mov     rcx, r8
     xor     r8d, r8d
-    jmp     matmul_q8_0_range
+    jmp     matmul_q8_0_range_any
 
 %if FAST_Q8
-
-tp_matmul_q8_0_batch4:
-    push    rbx
-    push    r12
-    push    rdi
-    push    rsi
-    push    rdx
-    push    rcx
-    push    r8
-    sub     rsp, 48                     ; 7 pushes (56) + 48 + 8(ret) = 112 (16B aligned)
-
-    ; Quantiza os 4 vetores de entrada (xs4[0..3]) de uma vez
-    mov     rax, rsi                    ; xs4
-    mov     rdi, [rax + 0]
-    mov     rsi, [rax + 8]
-    mov     rdx, [rax + 16]
-    mov     rcx, [rax + 24]
-    call    quantize_x_q8_0_batch4
-
-    mov     r8,  [rsp + 48]             ; K
-    mov     rcx, [rsp + 56]             ; M
-    mov     rdx, [rsp + 64]             ; outs4
-    mov     rdi, [rsp + 80]             ; W
-
-    mov     rbx, [rel tp_n_threads]
-    cmp     rbx, 1
-    jle     .b4_single
-
-    mov     [rel tp_W], rdi
-    mov     qword [rel tp_x], 0         ; sentinela: modo batch4!
-    mov     [rel tp_out], rdx
-    mov     [rel tp_M], rcx
-    mov     [rel tp_K], r8
-
-    mov     r12d, 1
-    lock xadd dword [rel tp_gen], r12d
-    inc     r12d
-
-    cmp     dword [rel tp_waiters], 0
-    je      .b4_main_slice
-    lea     rcx, [rel tp_gen]
-    call    WakeByAddressAll
-
-.b4_main_slice:
-    mov     rax, [rel tp_M]
-    lea     rax, [rax + rbx - 1]
-    xor     edx, edx
-    div     rbx
-    test    rax, rax
-    jz      .b4_wait
-
-    mov     rdi, [rel tp_W]
-    mov     rsi, [rel tp_out]
-    mov     rdx, [rel tp_K]
-    xor     ecx, ecx
-    mov     r8, rax
-    call    matmul_q8_0_batch4_range
-
-.b4_wait:
-    lea     rdi, [rel tp_done_arr]
-    mov     rcx, 1
-.b4_wtid:
-    cmp     rcx, rbx
-    jae     .b4_done
-    mov     rdx, rcx
-    shl     rdx, 6
-.b4_spin:
-    cmp     dword [rdi + rdx], r12d
-    je      .b4_ntid
-    pause
-    jmp     .b4_spin
-.b4_ntid:
-    inc     rcx
-    jmp     .b4_wtid
-
-.b4_done:
-    lfence
-    add     rsp, 48
-    pop     r8
-    pop     rcx
-    pop     rdx
-    pop     rsi
-    pop     rdi
-    pop     r12
-    pop     rbx
-    ret
-
-.b4_single:
-    mov     rsi, rdx                    ; outs4
-    mov     rdx, r8                     ; K
-    mov     r8, rcx                     ; r1 = M
-    xor     ecx, ecx                    ; r0 = 0
-    call    matmul_q8_0_batch4_range
-    jmp     .b4_done
-
 tp_gqa_attn:
     mov     rax, [rel tp_n_threads]
     cmp     rax, 1

@@ -20,6 +20,11 @@ struct jev_task_state {
     __u64 last_protected_ns, fork_hook_ns;
     __u8 fork_depth, inherited_taint, cgroup_monitored, binary_class;
 };
+struct jev_cgroup_state {
+    __s8 h[32];
+    __u32 model_gen, protected_open_count;
+    __u64 last_protected_ns;
+};
 struct jev_ring_event {
     __u64 hook_ns;
     __u32 pid, ppid, model_gen;

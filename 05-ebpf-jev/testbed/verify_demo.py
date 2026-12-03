@@ -77,7 +77,7 @@ def main():
             "approved_after_env":second==0 and protected_connect["verdict"]=="ALLOW" and report["local"]["approved"]==5,
             "blocked_chain":third==0 and "[Errno 1]" in report["chain"]["output"] and report["chain"]["bytes"]==0 and denied["verdict"] in ("DENY -EPERM","ABSTAIN_DENY -EPERM"),
             "lineage":fork["inherited"]==127 and fork["h"]==opened["h"] and denied["ppid"]==opened["pid"] and all(e["hook_ns"]>0 for e in report["lineage"]),
-            "hotswap":fourth==0 and probe==0 and len(after)==5 and before==after,
+            "hotswap":fourth==0 and probe==0 and len(after)==6 and before==after,
             "parity":"500 vectors, maximum embedding/state/score difference 0 LSB" in (run/"parity.txt").read_text()
         }
     finally:
