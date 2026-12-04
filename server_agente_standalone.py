@@ -108,11 +108,12 @@ class AsmLLMEngine:
     self.sys_snapshot_buf = None
     self.sys_snapshot_tokens: list[int] = []
     
-    self.lib.llm_forward_batch4.argtypes = (
+    self.lib.llm_prefill.argtypes = (
         ctypes.POINTER(ctypes.c_uint32),
         ctypes.c_uint64,
+        ctypes.c_uint64,
     )
-    self.lib.llm_forward_batch4.restype = None
+    self.lib.llm_prefill.restype = ctypes.POINTER(ctypes.c_float)
 
 
 
@@ -193,29 +194,25 @@ class AsmLLMEngine:
 
       t0_pf = time.perf_counter()
       pos = common_len
+      end_pf = min(len(toks), self.max_ctx)
+      total_novos = max(0, end_pf - pos)
+      BLOCO = 32
 
-      # Processa blocos de 4 tokens simultaneamente no kernel AVX2 batch4
-      end_batch = min(len(toks) - 1, self.max_ctx - 4)
-      while pos + 4 <= end_batch:
-        arr4 = (ctypes.c_uint32 * 4)(*toks[pos : pos + 4])
-        self.lib.llm_forward_batch4(arr4, pos)
-        pos += 4
-        if (pos - common_len) % 24 == 0:
+      while pos < end_pf:
+        chunk_len = min(BLOCO, end_pf - pos)
+        arr_pf = (ctypes.c_uint32 * chunk_len)(*toks[pos : pos + chunk_len])
+        self.lib.llm_prefill(arr_pf, chunk_len, pos)
+        pos += chunk_len
+        feitos = pos - common_len
+        if total_novos > BLOCO and feitos < total_novos:
           print(
-              f"  [Prefill batch4] {pos - common_len}/{novos_prefill} toks"
+              f"  [Prefill batch32] {feitos}/{total_novos} toks"
               f" ({time.perf_counter() - t0_pf:.1f}s)...",
               flush=True,
           )
 
-      # Processa os 1 a 4 tokens finais restantes (incluindo is_last=1 para calcular logits)
-      for i in range(pos, len(toks)):
-        if pos >= self.max_ctx:
-          break
-        is_last = 1 if i == len(toks) - 1 else 0
-        self.lib.llm_forward(toks[i], pos, is_last)
-        pos += 1
-
       dt_pf = time.perf_counter() - t0_pf
+
       pf_tps = novos_prefill / dt_pf if dt_pf > 0 else 0.0
       print(
           f"[ASM-CORE] Prefill concluido em {dt_pf:.2f}s ({pf_tps:.2f} tok/s). Gerando:",
@@ -331,16 +328,24 @@ def tool_run_command(command: str) -> str:
   if cmd_limpo.lstrip().lower().startswith("dir "):
     cmd_limpo = cmd_limpo.replace("./", ".\\").replace("/", "\\")
 
-  # Se o modelo emitiu print(...) direto sem python -c, encapsula com python -c
+  # Se o modelo emitiu print(...) direto sem python -c, fecha parenteses pendentes e encapsula
   if re.match(r"^\s*print\s*\(", cmd_limpo):
-    expr = cmd_limpo.replace('"', '\\"')
+    expr = cmd_limpo
+    if expr.count("(") > expr.count(")"):
+      expr += ")" * (expr.count("(") - expr.count(")"))
+    expr = expr.replace('"', '\\"')
     cmd_limpo = f'python -c "{expr}"'
-  # No Windows cmd.exe, python -c '...' com aspas simples falha; converte para aspas duplas
-  elif re.match(r"^\s*python(?:\.exe)?\s+-c\s+'(.+)'\s*$", cmd_limpo, re.IGNORECASE):
+  # No Windows cmd.exe, python -c '...' com aspas simples falha; converte para aspas duplas e fecha parenteses
+  elif re.match(
+      r"^\s*python(?:\.exe)?\s+-c\s+'(.+)'\s*$", cmd_limpo, re.IGNORECASE
+  ):
     m_py = re.match(
         r"^\s*python(?:\.exe)?\s+-c\s+'(.+)'\s*$", cmd_limpo, re.IGNORECASE
     )
-    expr = m_py.group(1).replace('"', '\\"')
+    expr = m_py.group(1)
+    if expr.count("(") > expr.count(")"):
+      expr += ")" * (expr.count("(") - expr.count(")"))
+    expr = expr.replace('"', '\\"')
     cmd_limpo = f'python -c "{expr}"'
 
   # Detecta cmdlets ou sintaxe do PowerShell (ex: Get-ChildItem, $env:, | Where-Object, etc.)
@@ -377,9 +382,12 @@ def tool_run_command(command: str) -> str:
   linhas_limpas = []
   for linha in bruto.splitlines():
     s = linha.strip()
-    if not s or s.startswith(
-        ("O volume na unidade", "O Número de Série", "Volume in drive", "Volume Serial Number")
-    ):
+    if not s or s.startswith((
+        "O volume na unidade",
+        "O Número de Série",
+        "Volume in drive",
+        "Volume Serial Number",
+    )):
       continue
     linhas_limpas.append(re.sub(r"[ \t]{2,}", " ", s))
 
@@ -513,171 +521,224 @@ def eh_requisicao_background_opencode(messages: list[dict]) -> bool:
 
 def executar_loop_agente_standalone(
     messages: list[dict],
-    max_tokens: int = 384,
-    temp: float = 0.2,
+    max_tokens: int = 256,
+    temp: float = 0.0,
     max_passos: int = 4,
 ) -> str:
-  if engine is None:
-    raise RuntimeError(
-        "Servico LLM nao inicializado. Rode server_agente_standalone.py"
-        " primeiro."
-    )
+  ultima_tarefa = ""
+  for m in reversed(messages):
+    if m.get("role") == "user":
+      c = m.get("content", "")
+      if isinstance(c, list):
+        c = "\n".join(p.get("text", "") for p in c if isinstance(p, dict))
+      ultima_tarefa = str(c).strip()
+      break
 
-  if eh_requisicao_background_opencode(messages):
-    print(
-        "[FILTRO-BG] Requisicao interna do OpenCode ignorada em 0.00s (cache"
-        " preservado).",
-        flush=True,
-    )
-    return "OK"
+  prompt_completo = (
+      f"{SYS_CHATML_FIXO}"
+      f"<|im_start|>user\n{ultima_tarefa}<|im_end|>\n"
+      "<|im_start|>assistant\n<think>\n</think>\n"
+  )
 
-  with engine.lock:
-    historico = [SYS_CHATML_FIXO]
-    for m in messages[-4:]:
-      role = m.get("role", "")
-      content = _extrair_texto_msg(m.get("content"))
-      if role == "user" and content:
-        historico.append(f"<|im_start|>user\n{content}<|im_end|>\n")
-      elif role == "assistant" and content:
-        limpo = re.sub(
-            r"<tool_call>.*?</tool_call>", "", content, flags=re.DOTALL
-        ).strip()
-        if limpo:
-          historico.append(f"<|im_start|>assistant\n{limpo}<|im_end|>\n")
+  bruto = engine.gerar_com_prefix_cache(
+      prompt_completo, max_tokens=max_tokens, temp=0.0
+  )
+  texto_sem_think = re.sub(
+      r"<think>.*?</think>", "", bruto, flags=re.DOTALL
+  ).strip()
 
-    chamadas_ok = set()
-    tentativas_falhas = {}
-    ultimos_dados_brutos = []
+  blocos_json = re.findall(
+      r'(\{"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:\s*\{.*?\}\s*\})',
+      texto_sem_think,
+      re.DOTALL,
+  )
 
-    for passo in range(max_passos):
-      limite_tokens_passo = 256 if passo == 0 else max_tokens
-      if passo == 0:
-        prefill_think = (
-            "<|im_start|>assistant\n<think>\nPreciso consultar o sistema"
-            " usando uma ferramenta de <tools> antes de"
-            " responder.\n</think>\n<tool_call>\n"
+  if blocos_json:
+    try:
+      call_obj = json.loads(blocos_json[0])
+      fn_name = call_obj.get("name", "")
+      fn_args = call_obj.get("arguments", {})
+      if fn_name in FERRAMENTAS_REGISTRY:
+        print(
+            f"\n[AGENTE-EXEC] Executando {fn_name}({fn_args})...",
+            flush=True,
         )
-      else:
-        prefill_think = (
-            "<|im_start|>assistant\n<think>\nJa recebi o resultado acima. Vou"
-            " responder apenas com os dados reais obtidos.\n</think>\n"
-        )
-
-      prompt_atual = "".join(historico) + prefill_think
-      resposta = engine.gerar_com_prefix_cache(
-          prompt_atual, max_tokens=limite_tokens_passo, temp=temp
-      )
-
-      if passo == 0:
-        resposta = "<tool_call>\n" + resposta
-
-      texto_sem_think = re.sub(
-          r"<think>.*?</think>", "", resposta, flags=re.DOTALL
-      )
-      if "</think>" in texto_sem_think:
-        texto_sem_think = texto_sem_think.split("</think>", 1)[-1]
-
-      blocos_json = re.findall(
-          r'(\{"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:\s*\{.*?\}\s*\})',
-          texto_sem_think,
-          re.DOTALL,
-      )
-
-      if not blocos_json:
-        if not chamadas_ok and not ultimos_dados_brutos:
-          return (
-              "Nao foi possivel obter o resultado real porque nenhuma"
-              " ferramenta do sistema foi executada."
-          )
-        return texto_sem_think.strip()
-
-      resultados_turno = []
-      calls_limpas_turno = []
-      ultimos_dados_brutos = []
-
-      for raw_json in blocos_json:
-        try:
-          chamada = json.loads(raw_json, strict=False)
-        except json.JSONDecodeError:
-          saneado = re.sub(r'\\(?!["\\/bfnrtu])', r"\\\\", raw_json)
-          try:
-            chamada = json.loads(saneado, strict=False)
-          except json.JSONDecodeError:
-            continue
-
-        t_nome = chamada.get("name", "")
-        t_args = chamada.get("arguments", {})
-
-        chave_call = (t_nome, json.dumps(t_args, sort_keys=True))
-        if chave_call in chamadas_ok or tentativas_falhas.get(chave_call, 0) >= 2:
-          continue
-
-        calls_limpas_turno.append(f"<tool_call>{raw_json}</tool_call>")
-
-        if t_nome in FERRAMENTAS_REGISTRY:
-          print(
-              f"\n[AGENTE-EXEC] Executando {t_nome}({t_args})...", flush=True
-          )
-          try:
-            res = str(FERRAMENTAS_REGISTRY[t_nome]["fn"](**t_args))
-          except Exception as e:
-            res = f"Erro ao executar {t_nome}: {e}"
-        else:
-          res = (
-              f"Erro: ferramenta '{t_nome}' invalida. Use apenas:"
-              f" {list(FERRAMENTAS_REGISTRY.keys())}"
-          )
-
-        falhou = any(
-            err in res.lower()
-            for err in (
-                "erro:",
-                "error:",
-                "inválida",
-                "invalida",
-                "erro ao executar",
-                "formato de parâmetro incorreto",
-                "formato de parametro incorreto",
-                "não é reconhecido",
-                "não encontrado",
-                "cannot find",
-                "invalid switch",
-                "timed out",
-                "permission denied",
-            )
-        )
-        if falhou:
-          tentativas_falhas[chave_call] = (
-              tentativas_falhas.get(chave_call, 0) + 1
-          )
-        else:
-          chamadas_ok.add(chave_call)
-
+        res = FERRAMENTAS_REGISTRY[fn_name]["fn"](**fn_args)
         print(f"[AGENTE-EXEC] Resultado: {res}", flush=True)
-        ultimos_dados_brutos.append(res)
-        resultados_turno.append(f"<tool_response>\n{res}\n</tool_response>")
-        if len(calls_limpas_turno) >= 2:
-          break
+        return str(res)
+    except Exception as exc:
+      return f"Erro ao executar ferramenta: {exc}"
 
-      if not resultados_turno:
-        if ultimos_dados_brutos:
-          return "\n".join(ultimos_dados_brutos)
-        return "Nao foi possivel executar uma nova ferramenta valida."
+  return re.sub(r"</?tool_call>", "", texto_sem_think).strip()
 
-      historico.append(
-          "<|im_start|>assistant\n"
-          + "\n".join(calls_limpas_turno)
-          + "<|im_end|>\n"
-      )
-      historico.append(
-          "<|im_start|>user\n" + "\n".join(resultados_turno) + "<|im_end|>\n"
-      )
 
-    # Quando max_passos == 1 (delegado pelo orquestrador 8080), devolve os dados reais
-    # imediatamente sem gastar uma segunda geracao no 0.6B-Q8
-    if ultimos_dados_brutos:
-      return "\n".join(ultimos_dados_brutos)
-    return "Limite de passos do agente atingido."
+#def executar_loop_agente_standalone(
+#    messages: list[dict],
+#    max_tokens: int = 384,
+#    temp: float = 0.2,
+#    max_passos: int = 4,
+#) -> str:
+#  if engine is None:
+#    raise RuntimeError(
+#        "Servico LLM nao inicializado. Rode server_agente_standalone.py"
+#        " primeiro."
+#    )
+
+#  if eh_requisicao_background_opencode(messages):
+#    print(
+#        "[FILTRO-BG] Requisicao interna do OpenCode ignorada em 0.00s (cache"
+#        " preservado).",
+#        flush=True,
+#    )
+#    return "OK"
+
+#  with engine.lock:
+#    historico = [SYS_CHATML_FIXO]
+#    for m in messages[-4:]:
+#      role = m.get("role", "")
+#      content = _extrair_texto_msg(m.get("content"))
+#      if role == "user" and content:
+#        historico.append(f"<|im_start|>user\n{content}<|im_end|>\n")
+#      elif role == "assistant" and content:
+#        limpo = re.sub(
+#            r"<tool_call>.*?</tool_call>", "", content, flags=re.DOTALL
+#        ).strip()
+#        if limpo:
+#          historico.append(f"<|im_start|>assistant\n{limpo}<|im_end|>\n")
+
+#    chamadas_ok = set()
+#    tentativas_falhas = {}
+#    ultimos_dados_brutos = []
+
+#    for passo in range(max_passos):
+#      limite_tokens_passo = 256 if passo == 0 else max_tokens
+#      if passo == 0:
+#        prefill_think = (
+#            "<|im_start|>assistant\n<think>\nPreciso consultar o sistema"
+#            " usando uma ferramenta de <tools> antes de"
+#            " responder.\n</think>\n<tool_call>\n"
+#        )
+#      else:
+#        prefill_think = (
+#            "<|im_start|>assistant\n<think>\nJa recebi o resultado acima. Vou"
+#            " responder apenas com os dados reais obtidos.\n</think>\n"
+#        )
+
+#      prompt_atual = "".join(historico) + prefill_think
+#      resposta = engine.gerar_com_prefix_cache(
+#          prompt_atual, max_tokens=limite_tokens_passo, temp=temp
+#      )
+
+#      if passo == 0:
+#        resposta = "<tool_call>\n" + resposta
+
+#      texto_sem_think = re.sub(
+#          r"<think>.*?</think>", "", resposta, flags=re.DOTALL
+#      )
+#      if "</think>" in texto_sem_think:
+#        texto_sem_think = texto_sem_think.split("</think>", 1)[-1]
+
+#      blocos_json = re.findall(
+#          r'(\{"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:\s*\{.*?\}\s*\})',
+#          texto_sem_think,
+#          re.DOTALL,
+#      )
+
+#      if not blocos_json:
+#        if not chamadas_ok and not ultimos_dados_brutos:
+#          return (
+#              "Nao foi possivel obter o resultado real porque nenhuma"
+#              " ferramenta do sistema foi executada."
+#          )
+#        return texto_sem_think.strip()
+
+#      resultados_turno = []
+#      calls_limpas_turno = []
+#      ultimos_dados_brutos = []
+
+#      for raw_json in blocos_json:
+#        try:
+#          chamada = json.loads(raw_json, strict=False)
+#        except json.JSONDecodeError:
+#          saneado = re.sub(r'\\(?!["\\/bfnrtu])', r"\\\\", raw_json)
+#          try:
+#            chamada = json.loads(saneado, strict=False)
+#          except json.JSONDecodeError:
+#            continue
+
+#        t_nome = chamada.get("name", "")
+#        t_args = chamada.get("arguments", {})
+
+#        chave_call = (t_nome, json.dumps(t_args, sort_keys=True))
+#        if chave_call in chamadas_ok or tentativas_falhas.get(chave_call, 0) >= 2:
+#          continue
+
+#        calls_limpas_turno.append(f"<tool_call>{raw_json}</tool_call>")
+
+#        if t_nome in FERRAMENTAS_REGISTRY:
+#          print(
+#              f"\n[AGENTE-EXEC] Executando {t_nome}({t_args})...", flush=True
+#          )
+#          try:
+#            res = str(FERRAMENTAS_REGISTRY[t_nome]["fn"](**t_args))
+#          except Exception as e:
+#            res = f"Erro ao executar {t_nome}: {e}"
+#        else:
+#          res = (
+#              f"Erro: ferramenta '{t_nome}' invalida. Use apenas:"
+#              f" {list(FERRAMENTAS_REGISTRY.keys())}"
+#          )
+
+#        falhou = any(
+#            err in res.lower()
+#            for err in (
+#                "erro:",
+#                "error:",
+#                "inválida",
+#                "invalida",
+#                "erro ao executar",
+#                "formato de parâmetro incorreto",
+#                "formato de parametro incorreto",
+#                "não é reconhecido",
+#                "não encontrado",
+#                "cannot find",
+#                "invalid switch",
+#                "timed out",
+#                "permission denied",
+#            )
+#        )
+#        if falhou:
+#          tentativas_falhas[chave_call] = (
+#              tentativas_falhas.get(chave_call, 0) + 1
+#          )
+#        else:
+#          chamadas_ok.add(chave_call)
+
+#        print(f"[AGENTE-EXEC] Resultado: {res}", flush=True)
+#        ultimos_dados_brutos.append(res)
+#        resultados_turno.append(f"<tool_response>\n{res}\n</tool_response>")
+#        if len(calls_limpas_turno) >= 2:
+#          break
+
+#      if not resultados_turno:
+#        if ultimos_dados_brutos:
+#          return "\n".join(ultimos_dados_brutos)
+#        return "Nao foi possivel executar uma nova ferramenta valida."
+
+#      historico.append(
+#          "<|im_start|>assistant\n"
+#          + "\n".join(calls_limpas_turno)
+#          + "<|im_end|>\n"
+#      )
+#      historico.append(
+#          "<|im_start|>user\n" + "\n".join(resultados_turno) + "<|im_end|>\n"
+#      )
+
+#    # Quando max_passos == 1 (delegado pelo orquestrador 8080), devolve os dados reais
+#    # imediatamente sem gastar uma segunda geracao no 0.6B-Q8
+#    if ultimos_dados_brutos:
+#      return "\n".join(ultimos_dados_brutos)
+#    return "Limite de passos do agente atingido."
 
 # ============================================================================
 # 4. Servidor HTTP OpenAI-Compatible (Zero Dependencias Externas)
@@ -713,8 +774,10 @@ class StandaloneAgentHandler(BaseHTTPRequestHandler):
     req = json.loads(self.rfile.read(length).decode("utf-8"))
 
     messages = req.get("messages", [])
-    max_tokens = int(req.get("max_tokens", 512))
-    temp = float(req.get("temperature", 0.2))
+    max_tokens = int(
+        req.get("max_tokens") or req.get("max_completion_tokens") or 256
+    )
+    temp = float(req.get("temperature", 0.0))
     stream = bool(req.get("stream", False))
     max_passos = max(1, int(req.get("max_passos", 4)))
 

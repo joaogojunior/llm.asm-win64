@@ -87,8 +87,12 @@ class FastAsmLLMEngine:
     ]
     self.lib.llm_forward.restype = ctypes.POINTER(ctypes.c_float)
 
-    self.lib.llm_forward_batch4.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
-    self.lib.llm_forward_batch4.restype = ctypes.POINTER(ctypes.c_float)
+    self.lib.llm_prefill.argtypes = (
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+    )
+    self.lib.llm_prefill.restype = ctypes.POINTER(ctypes.c_float)
 
     self.lib.llm_sample_greedy.restype = ctypes.c_uint64
 
@@ -207,44 +211,29 @@ class FastAsmLLMEngine:
           flush=True,
       )
 
-    t0 = time.perf_counter()
+    t0_pf = time.perf_counter()
     pos = prefixo_comum
     last_ptr = None
+    end_pf = min(len(toks), self.max_ctx)
+    total_novos = max(0, end_pf - pos)
+    BLOCO = 32
 
-    if len(novos) > 1:
-      prefill_sem_ultimo = novos[:-1]
-      i = 0
-      n_pre = len(prefill_sem_ultimo)
-      while i + 4 <= n_pre:
-        arr4 = (ctypes.c_uint32 * 4)(
-            prefill_sem_ultimo[i],
-            prefill_sem_ultimo[i + 1],
-            prefill_sem_ultimo[i + 2],
-            prefill_sem_ultimo[i + 3],
+    while pos < end_pf:
+      chunk_len = min(BLOCO, end_pf - pos)
+      arr_pf = (ctypes.c_uint32 * chunk_len)(*toks[pos : pos + chunk_len])
+      last_ptr = self.lib.llm_prefill(arr_pf, chunk_len, pos)
+      self.kv_cache.extend(toks[pos : pos + chunk_len])
+      pos += chunk_len
+      feitos = pos - prefixo_comum
+      if VERBOSE_CONSOLE and total_novos > BLOCO and feitos < total_novos:
+        print(
+            f"  [Prefill batch32] {feitos}/{total_novos} toks"
+            f" ({time.perf_counter() - t0_pf:.1f}s)...",
+            flush=True,
         )
-        self.lib.llm_forward_batch4(arr4, pos)
-        self.kv_cache.extend(prefill_sem_ultimo[i : i + 4])
-        pos += 4
-        i += 4
-        if VERBOSE_CONSOLE and i % 48 == 0:
-          print(
-              f"  [Prefill batch4] {i}/{n_pre} toks"
-              f" ({time.perf_counter() - t0:.1f}s)...",
-              flush=True,
-          )
-      while i < n_pre:
-        self.lib.llm_forward(prefill_sem_ultimo[i], pos, 0)
-        self.kv_cache.append(prefill_sem_ultimo[i])
-        pos += 1
-        i += 1
 
-    if novos:
-      last_tok = novos[-1]
-      last_ptr = self.lib.llm_forward(last_tok, pos, 1)
-      self.kv_cache.append(last_tok)
-      pos += 1
+    dt_p = time.perf_counter() - t0_pf
 
-    dt_p = time.perf_counter() - t0
     if VERBOSE_CONSOLE and novos:
       print(
           f"[ASM-HTTP] Prefill concluido em {dt_p:.2f}s"
@@ -312,24 +301,26 @@ def _extrair_texto(content) -> str:
 def _delegar_para_8081(tarefa: str) -> str:
   import urllib.request
 
-  payload = json.dumps({
-      "model": "qwen3-0.6b-q8-asm",
-      "messages": [{"role": "user", "content": tarefa}],
-      "max_tokens": 384,
-      "temperature": 0.1,
-      "max_passos": 1,
-      "stream": False,
-  }).encode("utf-8")
+  payload = json.dumps(
+      {
+          "model": "qwen3-0.6b-q8-agente",
+          "messages": [{"role": "user", "content": tarefa}],
+          "temperature": 0.0,
+          "max_tokens": 256,
+          "stream": False,
+      },
+      ensure_ascii=False,
+  ).encode("utf-8")
+  url_81 = f"http://127.0.0.1:{8081}/v1/chat/completions"
   req = urllib.request.Request(
-      "http://localhost:8081/v1/chat/completions",
+      url_81,
       data=payload,
       headers={"Content-Type": "application/json"},
       method="POST",
   )
-  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-  with opener.open(req, timeout=600) as resp:
+  with urllib.request.urlopen(req, timeout=120) as resp:
     data = json.loads(resp.read().decode("utf-8"))
-    return data["choices"][0]["message"]["content"]
+  return data["choices"][0]["message"]["content"]
 
 
 def formatar_mensagens_chatml(
@@ -385,15 +376,22 @@ def formatar_mensagens_chatml(
       " uma vez; se a ferramenta falhar ou retornar erro, NUNCA invente"
       " valores e informe claramente o motivo da falha ao usuario."
   )
-
+   
   ja_tem_tool_no_turno = any(m.get("role") == "tool" for m in messages)
   if getattr(engine, "ultimo_resultado_tool", "") and not ja_tem_tool_no_turno:
     sys_base += (
         "\nUltimo dado obtido do sistema nesta sessao:\n"
         f"{engine.ultimo_resultado_tool}\n"
-        "Se esses dados ja responderem a nova pergunta do usuario sem precisar"
-        " de calculo externo, responda diretamente em portugues."
+        "Regras sobre os dados acima:\n"
+        "- Se ja responderem a pergunta, responda diretamente em"
+        " portugues.\n"
+        "- Se o usuario pedir um calculo exato, chame executar_tarefa_local"
+        " passando em 'tarefa' SOMENTE a expressao numerica pura com os"
+        " numeros inteiros exatos na unidade pedida, sem dados extras"
+        " e sem valores aproximados, resumidos ou arredondados (ex: calcular"
+        " 345477312 + 643469504)."
     )
+
 
   partes = [f"<|im_start|>system\n{sys_base}<|im_end|>\n"]
 
@@ -440,10 +438,8 @@ def formatar_mensagens_chatml(
 
   if ja_tem_tool_no_turno:
     partes.append(
-        "<|im_start|>assistant\n<think>\nRecebi os dados em"
-        " <tool_response>. Vou analisar os valores acima e responder"
-        " diretamente a pergunta do usuario em portugues, sem usar tags XML."
-        "\n</think>\n"
+        "<|im_start|>assistant\n<think>\nRecebi os dados da ferramenta."
+        " Vou comparar os valores para responder em portugues:\n"
     )
   elif permitir_reasoning:
     partes.append("<|im_start|>assistant\n<think>\n")
@@ -668,33 +664,46 @@ class OpenAIHandler(BaseHTTPRequestHandler):
         }
 
         def _limpar_tags_xml(txt: str) -> str:
-          return re.sub(r"</?(?:think|tool_call|tool_response)>", "", txt)
-          
+          return re.sub(
+              r"</?(?:think|thinking|thought|tool_call|tool_response)>", "", txt
+          )
+
+        def _emitir_conteudo_seguro(forcar_fim: bool = False):
+          buf = _limpar_tags_xml(estado["buf_recente"])
+          if not forcar_fim and "<" in buf:
+            idx_lt = buf.rfind("<")
+            # Segura tag XML incompleta no final do buffer ate chegar '>'
+            if ">" not in buf[idx_lt:] and (len(buf) - idx_lt) < 25:
+              pronto, estado["buf_recente"] = buf[:idx_lt], buf[idx_lt:]
+              if pronto:
+                _enviar_delta({"content": pronto})
+              return
+          estado["buf_recente"] = ""
+          if buf:
+            _enviar_delta({"content": buf})
+
         def _on_token(pedaco: str):
           estado["texto_total"].append(pedaco)
           estado["buf_recente"] += pedaco
 
           if estado["em_think"]:
-            if "</think>" in estado["buf_recente"]:
-              antes, depois = estado["buf_recente"].split("</think>", 1)
-              if antes.strip():
-                _enviar_delta({"reasoning_content": antes})
-              estado["em_think"] = False
-              estado["buf_recente"] = depois
-              if "<tool_call>" in depois:
-                estado["em_tool"] = True
-                estado["buf_recente"] = ""
-              elif len(estado["buf_recente"]) > 18:
-                envio = estado["buf_recente"][:-18]
-                estado["buf_recente"] = estado["buf_recente"][-18:]
-                limpo = _limpar_tags_xml(envio)
-                if limpo:
-                  _enviar_delta({"content": limpo})
-            else:
-              if len(estado["buf_recente"]) > 10:
-                envio = estado["buf_recente"][:-10]
-                estado["buf_recente"] = estado["buf_recente"][-10:]
-                _enviar_delta({"reasoning_content": envio})
+            for tag_fim in ("</think>", "</thinking>", "</thought>"):
+              if tag_fim in estado["buf_recente"]:
+                antes, depois = estado["buf_recente"].split(tag_fim, 1)
+                if antes.strip():
+                  _enviar_delta({"reasoning_content": antes})
+                estado["em_think"] = False
+                estado["buf_recente"] = depois
+                if "<tool_call>" in depois:
+                  estado["em_tool"] = True
+                  estado["buf_recente"] = ""
+                else:
+                  _emitir_conteudo_seguro(forcar_fim=False)
+                return
+            if len(estado["buf_recente"]) > 14:
+              envio = estado["buf_recente"][:-14]
+              estado["buf_recente"] = estado["buf_recente"][-14:]
+              _enviar_delta({"reasoning_content": envio})
             return
 
           if estado["em_tool"]:
@@ -702,19 +711,12 @@ class OpenAIHandler(BaseHTTPRequestHandler):
 
           if "<tool_call>" in estado["buf_recente"]:
             antes, _ = estado["buf_recente"].split("<tool_call>", 1)
-            limpo = _limpar_tags_xml(antes)
-            if limpo:
-              _enviar_delta({"content": limpo})
+            estado["buf_recente"] = antes
+            _emitir_conteudo_seguro(forcar_fim=True)
             estado["em_tool"] = True
-            estado["buf_recente"] = ""
             return
 
-          if len(estado["buf_recente"]) > 18:
-            envio = estado["buf_recente"][:-18]
-            estado["buf_recente"] = estado["buf_recente"][-18:]
-            limpo = _limpar_tags_xml(envio)
-            if limpo:
-              _enviar_delta({"content": limpo})
+          _emitir_conteudo_seguro(forcar_fim=False)
 
         def _worker():
           try:
@@ -745,12 +747,13 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             bruto_completo, com_abertura_think=True
         )
         if not tool_calls and estado["buf_recente"] and not estado["em_tool"]:
-          sobra = _limpar_tags_xml(estado["buf_recente"])
-          if sobra:
-            if estado["em_think"]:
+          if estado["em_think"]:
+            sobra = _limpar_tags_xml(estado["buf_recente"])
+            if sobra:
               _enviar_delta({"reasoning_content": sobra})
-            else:
-              _enviar_delta({"content": sobra})
+            estado["buf_recente"] = ""
+          else:
+            _emitir_conteudo_seguro(forcar_fim=True)
 
         mcp_ativo_no_cliente = any(
             "executar_tarefa_local" in t.get("function", t).get("name", "")
@@ -768,29 +771,26 @@ class OpenAIHandler(BaseHTTPRequestHandler):
               break
             tarefas_executadas.add(tarefa_str.lower())
 
-            _enviar_delta(
-                {
-                    "reasoning_content": (
-                        f"\n[Orquestrador 8080 -> Agente 8081 ({tentativa + 1}): {tarefa_str}]\n"
-                    )
-                }
-            )
+            _enviar_delta({
+                "reasoning_content": (
+                    "\n[Orquestrador 8080 -> Agente 8081"
+                    f" ({tentativa + 1}): {tarefa_str}]\n"
+                )
+            })
             resultado_81 = _delegar_para_8081(tarefa_str)
             engine.ultimo_resultado_tool = resultado_81
 
             msgs_turno.extend([
                 {"role": "assistant", "tool_calls": calls_pendentes},
                 {"role": "tool", "content": resultado_81},
-                
             ])
             prompt_seguinte = formatar_mensagens_chatml(
                 msgs_turno, tools, permitir_reasoning=False
             )
-            estado["em_think"] = False
+            estado["em_think"] = True
             estado["em_tool"] = False
             estado["buf_recente"] = ""
             estado["texto_total"] = []
-
 
             with engine.lock:
               engine.gerar_com_prefix_cache(
@@ -802,7 +802,7 @@ class OpenAIHandler(BaseHTTPRequestHandler):
 
             bruto_turno = "".join(estado["texto_total"])
             _, _, novas_calls = extrair_reasoning_e_tool_calls(
-                bruto_turno, com_abertura_think=False
+                bruto_turno, com_abertura_think=True
             )
             if novas_calls and tentativa == 0:
               nova_tarefa = (
@@ -817,24 +817,20 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             break
 
           if estado["buf_recente"] and not estado["em_tool"]:
-            sobra = _limpar_tags_xml(estado["buf_recente"])
-            if sobra:
-              _enviar_delta({"content": sobra})
+            _emitir_conteudo_seguro(forcar_fim=True)
           _enviar_delta({}, finish_reason="stop")
         elif tool_calls:
-          _enviar_delta(
-              {
-                  "tool_calls": [
-                      {
-                          "index": i,
-                          "id": tc["id"],
-                          "type": "function",
-                          "function": tc["function"],
-                      }
-                      for i, tc in enumerate(tool_calls)
-                  ]
-              }
-          )
+          _enviar_delta({
+              "tool_calls": [
+                  {
+                      "index": i,
+                      "id": tc["id"],
+                      "type": "function",
+                      "function": tc["function"],
+                  }
+                  for i, tc in enumerate(tool_calls)
+              ]
+          })
           _enviar_delta({}, finish_reason="tool_calls")
         else:
           _enviar_delta({}, finish_reason="stop")
