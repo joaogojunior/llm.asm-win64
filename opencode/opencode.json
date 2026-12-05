@@ -1,0 +1,94 @@
+{
+  "$schema": "https://opencode.ai",
+  "provider": {
+    "asm-local": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Qwen3 ASM Local",
+      "options": {
+        "baseURL": "http://localhost:8080/v1",
+        "apiKey": "local-asm",
+        "timeout": 600000
+      },
+      "models": {
+        "qwen3-0.6b-q4_0": {
+          "name": "Qwen3 0.6B Q4_0 (Ultra Rápido)",
+          "temperature": 0,
+          "options": { "temperature": 0 },
+          "limit": { "context": 8192, "output": 2048 }
+        },
+        "qwen3-0.6b-q4_k": {
+          "name": "Qwen3 0.6B Q4_K",
+          "temperature": 0,
+          "options": { "temperature": 0 },
+          "limit": { "context": 8192, "output": 2048 }
+        },
+        "qwen3-0.6b-q8_0": {
+          "name": "Qwen3 0.6B Q8_0 (Agente)",
+          "temperature": 0,
+          "options": { "temperature": 0 },
+          "limit": { "context": 8192, "output": 2048 }
+        },
+        "qwen3-1.7b-q4_0": {
+          "name": "Qwen3 1.7B Q4_0 (Padrão)",
+          "temperature": 0,
+          "options": { "temperature": 0 },
+          "limit": { "context": 8192, "output": 2048 }
+        },
+        "qwen3-1.7b-q4_k": {
+          "name": "Qwen3 1.7B Q4_K",
+          "temperature": 0,
+          "options": { "temperature": 0 },
+          "limit": { "context": 8192, "output": 2048 }
+        },
+        "qwen3-1.7b-q8_0": {
+          "name": "Qwen3 1.7B Q8_0",
+          "temperature": 0,
+          "options": { "temperature": 0 },
+          "limit": { "context": 8192, "output": 2048 }
+        },
+        "qwen3-4b-q4_0": {
+          "name": "Qwen3 4B Q4_0",
+          "temperature": 0,
+          "options": { "temperature": 0 },
+          "limit": { "context": 8192, "output": 2048 }
+        },
+        "qwen3-4b-q4_k": {
+          "name": "Qwen3 4B Q4_K",
+          "temperature": 0,
+          "options": { "temperature": 0 },
+          "limit": { "context": 8192, "output": 2048 }
+        },
+        "qwen3-4b-q8_0": {
+          "name": "Qwen3 4B Q8_0 (Código / Speculative)",
+          "temperature": 0,
+          "options": { "temperature": 0 },
+          "limit": { "context": 8192, "output": 2048 }
+        }
+      }
+    }
+  },
+  "mcp": {
+    "agente_local_asm": {
+      "type": "local",
+      "command": [
+        "python",
+        "C:\\Users\\pc\\Downloads\\llm.asm-main\\mcp_agente_local.py"
+      ]
+    }
+  },
+  "agent": {
+    "build": {
+      "tools": {
+        "write": false,
+        "edit": false,
+        "bash": false,
+        "glob": false,
+        "grep": false,
+        "read": false,
+        "webfetch": false,
+        "websearch": false,
+        "agente_local_asm_*": true
+      }
+    }
+  }
+}
