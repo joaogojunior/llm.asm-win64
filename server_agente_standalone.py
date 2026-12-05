@@ -151,7 +151,7 @@ class AsmLLMEngine:
       self.cached_tokens = list(toks)
 
   def gerar_com_prefix_cache(
-      self, prompt_completo: str, max_tokens: int = 256, temp: float = 0.2
+      self, prompt_completo: str, max_tokens: int = 256, temp: float = 0.0
   ) -> str:
     """Reaproveita o KV-Cache e imprime telemetria em tempo real no console."""
     with self.lock:
@@ -291,7 +291,32 @@ def _normalizar_caminho(p: str) -> str:
 
 
 def tool_check_file_exists(file_path: str) -> str:
+  import glob
+
   p = _normalizar_caminho(file_path)
+  if "*" in p or "?" in p:
+    matches = sorted(glob.glob(p))
+    if not matches:
+      return f"Existe: False ({p})"
+    arquivos = []
+    pastas = []
+    for full in matches:
+      nome = os.path.basename(full)
+      if os.path.isdir(full):
+        pastas.append(nome)
+      elif os.path.isfile(full):
+        tam = os.path.getsize(full)
+        arquivos.append(f"{nome}: {tam} bytes ({tam / (1024*1024):.1f} MB)")
+    res = [f"Padrao: {p}"]
+    if arquivos:
+      res.append("Arquivos:\n- " + "\n- ".join(arquivos))
+    if pastas:
+      res.append(
+          "Subpastas (nao sao arquivos): "
+          + ", ".join(f"{d}/" for d in pastas)
+      )
+    return "\n".join(res)
+
   if not os.path.exists(p):
     return f"Existe: False ({p})"
   if os.path.isdir(p):
@@ -541,7 +566,7 @@ def executar_loop_agente_standalone(
   )
 
   bruto = engine.gerar_com_prefix_cache(
-      prompt_completo, max_tokens=max_tokens, temp=0.0
+      prompt_completo, max_tokens=max_tokens, temp=temp
   )
   texto_sem_think = re.sub(
       r"<think>.*?</think>", "", bruto, flags=re.DOTALL
@@ -571,174 +596,6 @@ def executar_loop_agente_standalone(
 
   return re.sub(r"</?tool_call>", "", texto_sem_think).strip()
 
-
-#def executar_loop_agente_standalone(
-#    messages: list[dict],
-#    max_tokens: int = 384,
-#    temp: float = 0.2,
-#    max_passos: int = 4,
-#) -> str:
-#  if engine is None:
-#    raise RuntimeError(
-#        "Servico LLM nao inicializado. Rode server_agente_standalone.py"
-#        " primeiro."
-#    )
-
-#  if eh_requisicao_background_opencode(messages):
-#    print(
-#        "[FILTRO-BG] Requisicao interna do OpenCode ignorada em 0.00s (cache"
-#        " preservado).",
-#        flush=True,
-#    )
-#    return "OK"
-
-#  with engine.lock:
-#    historico = [SYS_CHATML_FIXO]
-#    for m in messages[-4:]:
-#      role = m.get("role", "")
-#      content = _extrair_texto_msg(m.get("content"))
-#      if role == "user" and content:
-#        historico.append(f"<|im_start|>user\n{content}<|im_end|>\n")
-#      elif role == "assistant" and content:
-#        limpo = re.sub(
-#            r"<tool_call>.*?</tool_call>", "", content, flags=re.DOTALL
-#        ).strip()
-#        if limpo:
-#          historico.append(f"<|im_start|>assistant\n{limpo}<|im_end|>\n")
-
-#    chamadas_ok = set()
-#    tentativas_falhas = {}
-#    ultimos_dados_brutos = []
-
-#    for passo in range(max_passos):
-#      limite_tokens_passo = 256 if passo == 0 else max_tokens
-#      if passo == 0:
-#        prefill_think = (
-#            "<|im_start|>assistant\n<think>\nPreciso consultar o sistema"
-#            " usando uma ferramenta de <tools> antes de"
-#            " responder.\n</think>\n<tool_call>\n"
-#        )
-#      else:
-#        prefill_think = (
-#            "<|im_start|>assistant\n<think>\nJa recebi o resultado acima. Vou"
-#            " responder apenas com os dados reais obtidos.\n</think>\n"
-#        )
-
-#      prompt_atual = "".join(historico) + prefill_think
-#      resposta = engine.gerar_com_prefix_cache(
-#          prompt_atual, max_tokens=limite_tokens_passo, temp=temp
-#      )
-
-#      if passo == 0:
-#        resposta = "<tool_call>\n" + resposta
-
-#      texto_sem_think = re.sub(
-#          r"<think>.*?</think>", "", resposta, flags=re.DOTALL
-#      )
-#      if "</think>" in texto_sem_think:
-#        texto_sem_think = texto_sem_think.split("</think>", 1)[-1]
-
-#      blocos_json = re.findall(
-#          r'(\{"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:\s*\{.*?\}\s*\})',
-#          texto_sem_think,
-#          re.DOTALL,
-#      )
-
-#      if not blocos_json:
-#        if not chamadas_ok and not ultimos_dados_brutos:
-#          return (
-#              "Nao foi possivel obter o resultado real porque nenhuma"
-#              " ferramenta do sistema foi executada."
-#          )
-#        return texto_sem_think.strip()
-
-#      resultados_turno = []
-#      calls_limpas_turno = []
-#      ultimos_dados_brutos = []
-
-#      for raw_json in blocos_json:
-#        try:
-#          chamada = json.loads(raw_json, strict=False)
-#        except json.JSONDecodeError:
-#          saneado = re.sub(r'\\(?!["\\/bfnrtu])', r"\\\\", raw_json)
-#          try:
-#            chamada = json.loads(saneado, strict=False)
-#          except json.JSONDecodeError:
-#            continue
-
-#        t_nome = chamada.get("name", "")
-#        t_args = chamada.get("arguments", {})
-
-#        chave_call = (t_nome, json.dumps(t_args, sort_keys=True))
-#        if chave_call in chamadas_ok or tentativas_falhas.get(chave_call, 0) >= 2:
-#          continue
-
-#        calls_limpas_turno.append(f"<tool_call>{raw_json}</tool_call>")
-
-#        if t_nome in FERRAMENTAS_REGISTRY:
-#          print(
-#              f"\n[AGENTE-EXEC] Executando {t_nome}({t_args})...", flush=True
-#          )
-#          try:
-#            res = str(FERRAMENTAS_REGISTRY[t_nome]["fn"](**t_args))
-#          except Exception as e:
-#            res = f"Erro ao executar {t_nome}: {e}"
-#        else:
-#          res = (
-#              f"Erro: ferramenta '{t_nome}' invalida. Use apenas:"
-#              f" {list(FERRAMENTAS_REGISTRY.keys())}"
-#          )
-
-#        falhou = any(
-#            err in res.lower()
-#            for err in (
-#                "erro:",
-#                "error:",
-#                "inválida",
-#                "invalida",
-#                "erro ao executar",
-#                "formato de parâmetro incorreto",
-#                "formato de parametro incorreto",
-#                "não é reconhecido",
-#                "não encontrado",
-#                "cannot find",
-#                "invalid switch",
-#                "timed out",
-#                "permission denied",
-#            )
-#        )
-#        if falhou:
-#          tentativas_falhas[chave_call] = (
-#              tentativas_falhas.get(chave_call, 0) + 1
-#          )
-#        else:
-#          chamadas_ok.add(chave_call)
-
-#        print(f"[AGENTE-EXEC] Resultado: {res}", flush=True)
-#        ultimos_dados_brutos.append(res)
-#        resultados_turno.append(f"<tool_response>\n{res}\n</tool_response>")
-#        if len(calls_limpas_turno) >= 2:
-#          break
-
-#      if not resultados_turno:
-#        if ultimos_dados_brutos:
-#          return "\n".join(ultimos_dados_brutos)
-#        return "Nao foi possivel executar uma nova ferramenta valida."
-
-#      historico.append(
-#          "<|im_start|>assistant\n"
-#          + "\n".join(calls_limpas_turno)
-#          + "<|im_end|>\n"
-#      )
-#      historico.append(
-#          "<|im_start|>user\n" + "\n".join(resultados_turno) + "<|im_end|>\n"
-#      )
-
-#    # Quando max_passos == 1 (delegado pelo orquestrador 8080), devolve os dados reais
-#    # imediatamente sem gastar uma segunda geracao no 0.6B-Q8
-#    if ultimos_dados_brutos:
-#      return "\n".join(ultimos_dados_brutos)
-#    return "Limite de passos do agente atingido."
 
 # ============================================================================
 # 4. Servidor HTTP OpenAI-Compatible (Zero Dependencias Externas)
@@ -930,7 +787,7 @@ if __name__ == "__main__":
   )
   parser.add_argument("--ctx", type=int, default=4096)
   parser.add_argument("--port", type=int, default=8080)
-  parser.add_argument("--threads", type=int, default=2)
+  parser.add_argument("--threads", type=int, default=4)
   args = parser.parse_args()
 
   modelo_escolhido = MODELOS_AGENTE[args.model]

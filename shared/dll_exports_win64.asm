@@ -18,6 +18,17 @@ extern transformer_forward
 extern transformer_prefill
 extern argmax_f32
 extern sample_top_p
+extern rmsnorm_avx2
+extern tp_matmul_q8_0
+extern matmul_set_wq4
+extern quantize_x_q8_0_to
+extern q8b_xq
+extern q8b_xs
+extern q8b_n
+extern q8b_out_stride
+extern rmsnorm_avx2
+extern tp_matmul_q8_0
+extern matmul_set_wq4
 
 section .text
 
@@ -38,6 +49,7 @@ global llm_get_max_seq
 global llm_get_eos
 global llm_save_kv
 global llm_load_kv
+global llm_forward_batchN_logits
 
 DllMain:
     mov     eax, 1
@@ -196,17 +208,239 @@ llm_forward_batch4:
     ret
 
 ; void llm_forward_batch4_logits(const uint32 *toks4, uint64 pos_start, float **logits4_out)
+; Win64: rcx = toks4, rdx = pos_start, r8 = logits4_out (4 vetores contiguos de vocab_size)
 llm_forward_batch4_logits:
+    push    rbx
+    push    rbp
     push    rdi
     push    rsi
+    push    r12
+    push    r13
+    push    r14
+    push    r15
     sub     rsp, 40
-    mov     rdi, rcx
+
+    mov     r12, rcx                    ; toks4
+    mov     r13, rdx                    ; pos_start
+    mov     r14, r8                     ; logits4_out
+    lea     rbx, [rel g_ctx]
+
+    cmp     qword [rbx + CTX_BB_X], 0
+    je      .fallback_q4
+    cmp     dword [rbx + CTX_Q4_LAYERS], 0
+    jne     .fallback_q4
+    cmp     dword [rbx + CTX_Q4_EMBED], 0
+    jne     .fallback_q4
+
+    ; 1. 1 passada nas 28 camadas para os 4 tokens -> BX[0..3]
+    mov     rdi, r12
     mov     rsi, 4
+    mov     rdx, r13
     call    transformer_prefill
+
+    ; 2. RMSNorm + quantizacao Q8_0 dos 4 vetores -> q8b_xq / q8b_xs
+    mov     r15, [rbx + CTX_DIM]
+    shl     r15, 2                      ; SX = dim * 4
+    xor     ebp, ebp                    ; b = 0..3
+.norm_q_lp:
+    cmp     rbp, 4
+    jae     .lmhead_batch
+
+    mov     rdi, rbp
+    imul    rdi, r15
+    mov     rsi, rdi
+    add     rdi, [rbx + CTX_BB_XB]      ; dst = BB_XB[b]
+    add     rsi, [rbx + CTX_BB_X]       ; src = BX[b]
+    mov     rdx, [rbx + CTX_FINAL_NORM_PTR]
+    mov     rcx, [rbx + CTX_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+
+    mov     rdi, rbp
+    imul    rdi, r15
+    add     rdi, [rbx + CTX_BB_XB]      ; src_b = BB_XB[b]
+    mov     rsi, [rbx + CTX_DIM]        ; K = dim
+    imul    rdx, rbp, Q8B_XQ_STRIDE
+    lea     rax, [rel q8b_xq]
+    add     rdx, rax                    ; dst_q
+    imul    rcx, rbp, Q8B_XS_STRIDE
+    lea     rax, [rel q8b_xs]
+    add     rcx, rax                    ; dst_s
+    call    quantize_x_q8_0_to
+
+    inc     rbp
+    jmp     .norm_q_lp
+
+.lmhead_batch:
+    ; 3. 1 unica leitura da matriz LM-head para os 4 tokens simultaneamente
+    xor     edi, edi
+    call    matmul_set_wq4
+
+    mov     rax, [rbx + CTX_VOCAB_SIZE]
+    shl     rax, 2                      ; out_stride = vocab_size * 4
+    mov     [rel q8b_out_stride], rax
+    mov     qword [rel q8b_n], 4
+
+    mov     rdi, [rbx + CTX_LMHEAD_PTR] ; W
+    mov     rsi, [rbx + CTX_BB_XB]      ; src (nao usado quando q8b_n=4, mas valido)
+    mov     rdx, [r14]                  ; out = logits4_out[0] (4x vocab contiguo)
+    mov     rcx, [rbx + CTX_VOCAB_SIZE] ; M = vocab_size
+    mov     r8,  [rbx + CTX_DIM]        ; K = dim
+    call    tp_matmul_q8_0
+
+    mov     qword [rel q8b_n], 0
+    jmp     .done
+
+.fallback_q4:
+    xor     ebp, ebp                    ; b = 0..3
+.q4_lp:
+    cmp     rbp, 4
+    jae     .done
+
+    mov     edi, [r12 + rbp * 4]
+    mov     rsi, r13
+    add     rsi, rbp
+    mov     edx, 1
+    call    transformer_forward
+
+    mov     rsi, [rbx + CTX_BUF_LOGITS]
+    mov     rdi, [r14 + rbp * 8]
+    mov     rcx, [rbx + CTX_VOCAB_SIZE]
+    rep     movsd
+
+    inc     rbp
+    jmp     .q4_lp
+
+.done:
     add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
     pop     rsi
     pop     rdi
+    pop     rbp
+    pop     rbx
     ret
+
+
+; void llm_forward_batchN_logits(const uint32 *toks, uint64 n_toks, uint64 pos_start, float **logits_out)
+; Win64: rcx = toks, rdx = n_toks (1..16), r8 = pos_start, r9 = logits_out
+llm_forward_batchN_logits:
+    push    rbx
+    push    rbp
+    push    rdi
+    push    rsi
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 40
+
+    mov     r12, rcx                    ; toks
+    mov     r13, rdx                    ; n_toks
+    mov     r14, r8                     ; pos_start
+    mov     r15, r9                     ; logits_out
+    lea     rbx, [rel g_ctx]
+
+    cmp     qword [rbx + CTX_BB_X], 0
+    je      .fb_q4
+    cmp     dword [rbx + CTX_Q4_LAYERS], 0
+    jne     .fb_q4
+    cmp     dword [rbx + CTX_Q4_EMBED], 0
+    jne     .fb_q4
+
+    ; 1. 1 passada nas camadas para todos os n_toks -> BX[0..n_toks-1]
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     rdx, r14
+    call    transformer_prefill
+
+    ; 2. RMSNorm + quantizacao Q8_0 dos n_toks vetores -> q8b_xq / q8b_xs
+    mov     rax, [rbx + CTX_DIM]
+    shl     rax, 2
+    mov     [rsp + 32], rax             ; SX = dim * 4
+    xor     ebp, ebp                    ; b = 0..n_toks-1
+.nq_lp:
+    cmp     rbp, r13
+    jae     .lm_batch
+
+    mov     rdi, rbp
+    imul    rdi, [rsp + 32]
+    mov     rsi, rdi
+    add     rdi, [rbx + CTX_BB_XB]
+    add     rsi, [rbx + CTX_BB_X]
+    mov     rdx, [rbx + CTX_FINAL_NORM_PTR]
+    mov     rcx, [rbx + CTX_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+
+    mov     rdi, rbp
+    imul    rdi, [rsp + 32]
+    add     rdi, [rbx + CTX_BB_XB]
+    mov     rsi, [rbx + CTX_DIM]
+    imul    rdx, rbp, Q8B_XQ_STRIDE
+    lea     rax, [rel q8b_xq]
+    add     rdx, rax
+    imul    rcx, rbp, Q8B_XS_STRIDE
+    lea     rax, [rel q8b_xs]
+    add     rcx, rax
+    call    quantize_x_q8_0_to
+
+    inc     rbp
+    jmp     .nq_lp
+
+.lm_batch:
+    xor     edi, edi
+    call    matmul_set_wq4
+
+    mov     rax, [rbx + CTX_VOCAB_SIZE]
+    shl     rax, 2
+    mov     [rel q8b_out_stride], rax
+    mov     [rel q8b_n], r13
+
+    mov     rdi, [rbx + CTX_LMHEAD_PTR]
+    mov     rsi, [rbx + CTX_BB_XB]
+    mov     rdx, [r15]                  ; logits_out[0] (n_toks x vocab contiguo)
+    mov     rcx, [rbx + CTX_VOCAB_SIZE]
+    mov     r8,  [rbx + CTX_DIM]
+    call    tp_matmul_q8_0
+
+    mov     qword [rel q8b_n], 0
+    jmp     .done
+
+.fb_q4:
+    xor     ebp, ebp
+.q4_lp:
+    cmp     rbp, r13
+    jae     .done
+
+    mov     edi, [r12 + rbp * 4]
+    mov     rsi, r14
+    add     rsi, rbp
+    mov     edx, 1
+    call    transformer_forward
+
+    mov     rsi, [rbx + CTX_BUF_LOGITS]
+    mov     rdi, [r15 + rbp * 8]
+    mov     rcx, [rbx + CTX_VOCAB_SIZE]
+    rep     movsd
+
+    inc     rbp
+    jmp     .q4_lp
+
+.done:
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rsi
+    pop     rdi
+    pop     rbp
+    pop     rbx
+    ret
+
 
 ; uint64 llm_sample_greedy(void)
 llm_sample_greedy:

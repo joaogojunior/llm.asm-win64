@@ -13,6 +13,7 @@ mkdir build_win64 2>nul
 %NASM% -f win64 -DFAST_Q8=1 -DPREFILL_BATCHED=1 -I shared/ shared/syscalls_win64.asm -o build_win64/syscalls_win64.obj
 %NASM% -f win64 -DFAST_Q8=1 -DPREFILL_BATCHED=1 -I shared/ shared/threads_win64.asm -o build_win64/threads_win64.obj
 %NASM% -f win64 -DFAST_Q8=1 -DPREFILL_BATCHED=1 -I shared/ shared/dll_exports_win64.asm -o build_win64/dll_exports_win64.obj
+%NASM% -f win64 -DFAST_Q8=1 -DPREFILL_BATCHED=1 -I shared/ shared/matmul_win64_2row.asm -o build_win64/matmul_win64_2row.obj
 
 %LD% --shared -e DllMain -s -L %W64_LIB% ^
   build_win64/dll_exports_win64.obj ^
@@ -23,5 +24,6 @@ mkdir build_win64 2>nul
   build_win64/math.obj ^
   build_win64/syscalls_win64.obj ^
   build_win64/threads_win64.obj ^
+  build_win64/matmul_win64_2row.obj ^
   -lkernel32 -lsynchronization ^
   -o build_win64/llm_core.dll

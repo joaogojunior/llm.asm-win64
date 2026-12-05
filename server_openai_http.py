@@ -13,14 +13,32 @@ BASE_DIR = Path(__file__).resolve().parent
 DLL_PATH = BASE_DIR / "build_win64" / "llm_core.dll"
 
 MODELOS_DISPONIVEIS = {
-    "1.7b": BASE_DIR / "models" / "qwen3-1.7b-q4_0.asmbin",
+    # Aliases curtos
     "0.6b": BASE_DIR / "models" / "qwen3-0.6b-q4_0.asmbin",
-    "1.7b-q8": BASE_DIR / "models" / "qwen3-1.7b-q8_0.asmbin",
+    "0.6b-q4k": BASE_DIR / "models" / "qwen3-0.6b-q4_k.asmbin",
     "0.6b-q8": BASE_DIR / "models" / "qwen3-0.6b-q8_0.asmbin",
+    "1.7b": BASE_DIR / "models" / "qwen3-1.7b-q4_0.asmbin",
+    "1.7b-q4k": BASE_DIR / "models" / "qwen3-1.7b-q4_k.asmbin",
+    "1.7b-q8": BASE_DIR / "models" / "qwen3-1.7b-q8_0.asmbin",
+    "4b": BASE_DIR / "models" / "qwen3-4b-q4_0.asmbin",
+    "4b-q4k": BASE_DIR / "models" / "qwen3-4b-q4_k.asmbin",
+    "4b-q8": BASE_DIR / "models" / "qwen3-4b-q8_0.asmbin",
+    # IDs completos para clientes OpenAI / OpenCode
+    "qwen3-0.6b-q4_0-asm": BASE_DIR / "models" / "qwen3-0.6b-q4_0.asmbin",
+    "qwen3-0.6b-q4_k-asm": BASE_DIR / "models" / "qwen3-0.6b-q4_k.asmbin",
+    "qwen3-0.6b-q8_0-asm": BASE_DIR / "models" / "qwen3-0.6b-q8_0.asmbin",
+    "qwen3-1.7b-q4_0-asm": BASE_DIR / "models" / "qwen3-1.7b-q4_0.asmbin",
+    "qwen3-1.7b-q4_k-asm": BASE_DIR / "models" / "qwen3-1.7b-q4_k.asmbin",
+    "qwen3-1.7b-q8_0-asm": BASE_DIR / "models" / "qwen3-1.7b-q8_0.asmbin",
+    "qwen3-4b-q4_0-asm": BASE_DIR / "models" / "qwen3-4b-q4_0.asmbin",
+    "qwen3-4b-q4_k-asm": BASE_DIR / "models" / "qwen3-4b-q4_k.asmbin",
+    "qwen3-4b-q8_0-asm": BASE_DIR / "models" / "qwen3-4b-q8_0.asmbin",
+    # Retrocompatibilidade com nomes anteriores
     "qwen3-1.7b-asm": BASE_DIR / "models" / "qwen3-1.7b-q4_0.asmbin",
     "qwen3-0.6b-asm": BASE_DIR / "models" / "qwen3-0.6b-q4_0.asmbin",
     "qwen3-1.7b-q8-asm": BASE_DIR / "models" / "qwen3-1.7b-q8_0.asmbin",
     "qwen3-0.6b-q8-asm": BASE_DIR / "models" / "qwen3-0.6b-q8_0.asmbin",
+    "qwen3-4b-asm": BASE_DIR / "models" / "qwen3-4b-q4_k.asmbin",
 }
 
 TOK_IM_START = 151644
@@ -41,7 +59,7 @@ class FastAsmLLMEngine:
       dll_path: Path,
       model_path: Path,
       max_ctx: int = 8192,
-      threads: int = 2,
+      threads: int = 4,
   ):
     self.dll_path = Path(dll_path)
     self.model_path = Path(model_path)
@@ -49,6 +67,10 @@ class FastAsmLLMEngine:
     self.threads = int(threads)
     self.lock = threading.Lock()
     self.kv_cache = []
+    self.draft_lib = None
+    self.draft_kv_cache = []
+    self.spec_bufs = None
+    self.spec_ptrs = None
     self._carregar_dll()
     self._inicializar_modelo(self.model_path, self.max_ctx)
     self.ultimo_resultado_tool = ""
@@ -87,21 +109,32 @@ class FastAsmLLMEngine:
     ]
     self.lib.llm_forward.restype = ctypes.POINTER(ctypes.c_float)
 
-    self.lib.llm_prefill.argtypes = (
+    self.lib.llm_prefill.argtypes = [
         ctypes.POINTER(ctypes.c_uint32),
         ctypes.c_uint64,
         ctypes.c_uint64,
-    )
+    ]
     self.lib.llm_prefill.restype = ctypes.POINTER(ctypes.c_float)
 
     self.lib.llm_sample_greedy.restype = ctypes.c_uint64
 
+    if hasattr(self.lib, "llm_forward_batchN_logits"):
+      self.lib.llm_forward_batchN_logits.argtypes = [
+          ctypes.c_void_p,
+          ctypes.c_uint64,
+          ctypes.c_uint64,
+          ctypes.c_void_p,
+      ]
+      self.lib.llm_forward_batchN_logits.restype = None
+
   def _inicializar_modelo(self, model_path: Path, max_ctx: int):
     if getattr(self, "inicializado", False):
       self.lib.llm_shutdown()
-      k32 = ctypes.windll.kernel32
+      self.inicializado = False
+      k32 = ctypes.WinDLL("kernel32", use_last_error=True)
       k32.FreeLibrary.argtypes = [ctypes.c_void_p]
-      k32.FreeLibrary(self.lib._handle)
+      k32.FreeLibrary.restype = ctypes.c_int
+      k32.FreeLibrary(ctypes.c_void_p(self.lib._handle))
       self._carregar_dll()
 
     rc = self.lib.llm_init(
@@ -114,6 +147,7 @@ class FastAsmLLMEngine:
     self.max_ctx = int(max_ctx)
     self.vocab_size = 151936
     self.kv_cache = []
+    self.ultimo_resultado_tool = ""
     print(
         f"[ASM-HTTP] Modelo ativo: {self.model_path.name} |"
         f" max_ctx={self.max_ctx} | threads={self.threads}",
@@ -123,39 +157,28 @@ class FastAsmLLMEngine:
   def garantir_configuracao(
       self, model_req: str | None = None, ctx_req: int | None = None
   ):
-    alvo_model = self.model_path
+    novo_modelo = self.model_path
     if model_req:
       chave = model_req.strip().lower()
-      if chave in MODELOS_DISPONIVEIS and MODELOS_DISPONIVEIS[chave].exists():
-        alvo_model = MODELOS_DISPONIVEIS[chave]
-      elif (
-          "0.6b" in chave
-          and "q8" in chave
-          and MODELOS_DISPONIVEIS["0.6b-q8"].exists()
-      ):
-        alvo_model = MODELOS_DISPONIVEIS["0.6b-q8"]
-      elif (
-          "1.7b" in chave
-          and "q8" in chave
-          and MODELOS_DISPONIVEIS["1.7b-q8"].exists()
-      ):
-        alvo_model = MODELOS_DISPONIVEIS["1.7b-q8"]
-      elif "0.6b" in chave and MODELOS_DISPONIVEIS["0.6b"].exists():
-        alvo_model = MODELOS_DISPONIVEIS["0.6b"]
-      elif "1.7b" in chave and MODELOS_DISPONIVEIS["1.7b"].exists():
-        alvo_model = MODELOS_DISPONIVEIS["1.7b"]
+      if chave in MODELOS_DISPONIVEIS:
+        candidato = MODELOS_DISPONIVEIS[chave]
+      else:
+        nome_arq = chave if chave.endswith(".asmbin") else f"{chave}.asmbin"
+        candidato = BASE_DIR / "models" / nome_arq
+      if candidato.exists():
+        novo_modelo = candidato
 
-    alvo_ctx = self.max_ctx
-    if ctx_req and int(ctx_req) >= 1024 and int(ctx_req) != self.max_ctx:
-      alvo_ctx = int(ctx_req)
+    novo_ctx = self.max_ctx
+    if ctx_req is not None:
+      novo_ctx = max(512, min(8192, int(ctx_req)))
 
-    if alvo_model != self.model_path or alvo_ctx != self.max_ctx:
+    if novo_modelo != self.model_path or novo_ctx != self.max_ctx:
       print(
-          f"[ASM-HTTP] Recarregando motor -> {alvo_model.name}"
-          f" (max_ctx={alvo_ctx})...",
+          f"\n[ASM-HTTP] Trocando configuracao: modelo={novo_modelo.name} |"
+          f" max_ctx={novo_ctx}...",
           flush=True,
       )
-      self._inicializar_modelo(alvo_model, alvo_ctx)
+      self._inicializar_modelo(novo_modelo, novo_ctx)
 
   def encode_chatml(self, texto: str) -> list[int]:
     tokens = []
@@ -180,19 +203,225 @@ class FastAsmLLMEngine:
       return ""
     return buf.raw[:n].decode("utf-8", errors="replace")
 
+  def _garantir_draft(self) -> bool:
+    if self.model_path.name.lower() != "qwen3-4b-q8_0.asmbin":
+      return False
+    if not hasattr(self.lib, "llm_forward_batchN_logits"):
+      return False
+    if self.draft_lib is not None:
+      return True
+
+    draft_dll = self.dll_path.parent / "llm_core_draft.dll"
+    draft_model = BASE_DIR / "models" / "qwen3-0.6b-q4_0.asmbin"
+    if not draft_dll.exists() or not draft_model.exists():
+      return False
+
+    dlib = ctypes.CDLL(str(draft_dll))
+    dlib.llm_init.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+    ]
+    dlib.llm_init.restype = ctypes.c_int
+    rc = dlib.llm_init(
+        str(draft_model).encode("utf-8"), self.max_ctx, self.threads
+    )
+    if rc != 0:
+      return False
+
+    dlib.llm_forward.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+        ctypes.c_uint32,
+    ]
+    dlib.llm_forward.restype = ctypes.POINTER(ctypes.c_float)
+    dlib.llm_prefill.argtypes = [
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+    ]
+    dlib.llm_prefill.restype = ctypes.POINTER(ctypes.c_float)
+    dlib.llm_sample_greedy.restype = ctypes.c_uint64
+
+    self.draft_lib = dlib
+    self.draft_kv_cache = []
+    self.spec_bufs = np.zeros((8, self.vocab_size), dtype=np.float32)
+    self.spec_ptrs = (ctypes.c_uint64 * 8)(
+        *[self.spec_bufs[k].ctypes.data for k in range(8)]
+    )
+    print(
+        "[ASM-HTTP] Speculative Draft ativo: qwen3-0.6b-q4_0.asmbin (N-gram +"
+        " Batch=8)",
+        flush=True,
+    )
+    return True
+
+  @staticmethod
+  def _buscar_ngram(historico: list[int], k_max: int = 7) -> list[int]:
+    for n in (3, 2):
+      if len(historico) <= n + 1:
+        continue
+      padrao = historico[-n:]
+      limite = len(historico) - n
+      for i in range(limite - 1, -1, -1):
+        if historico[i : i + n] == padrao:
+          inicio = i + n
+          fim = min(len(historico), inicio + k_max)
+          if fim > inicio:
+            return historico[inicio:fim]
+    return []
+
+  def _decode_especulativo(
+      self,
+      toks_prompt: list[int],
+      pos: int,
+      max_tokens: int,
+      on_token=None,
+  ) -> list[str]:
+    # Sincroniza KV-cache do draft (0.6B-Q4_0) com o prefixo atual
+    pref_d = 0
+    lim_d = min(len(self.draft_kv_cache), max(0, len(toks_prompt) - 1))
+    while (
+        pref_d < lim_d
+        and self.draft_kv_cache[pref_d] == toks_prompt[pref_d]
+    ):
+      pref_d += 1
+    self.draft_kv_cache = self.draft_kv_cache[:pref_d]
+    novos_d = toks_prompt[pref_d:]
+    if novos_d:
+      arr_d = (ctypes.c_uint32 * len(novos_d))(*novos_d)
+      self.draft_lib.llm_prefill(arr_d, len(novos_d), pref_d)
+      self.draft_kv_cache.extend(novos_d)
+
+    nxt = int(self.lib.llm_sample_greedy())
+    historico = list(toks_prompt)
+    saida = []
+    k_dinamico = 4
+
+    while len(saida) < max_tokens and pos < self.max_ctx:
+      if nxt in (TOK_ENDOFTEXT, TOK_IM_END):
+        break
+
+      pedaco = self.decode_token(nxt)
+      saida.append(pedaco)
+      historico.append(nxt)
+      if VERBOSE_CONSOLE:
+        print(pedaco, end="", flush=True)
+      if on_token is not None:
+        on_token(pedaco)
+
+      ultimos = "".join(saida[-8:])
+      if "</tool_call>" in ultimos or "</tool_response>" in ultimos:
+        # Sincroniza posicao final antes de sair
+        self.lib.llm_forward(nxt, pos, 0)
+        self.kv_cache.append(nxt)
+        self.draft_lib.llm_forward(nxt, pos, 0)
+        self.draft_kv_cache.append(nxt)
+        break
+
+      if pos + 1 >= self.max_ctx:
+        break
+
+      # 1) N-gram lookup de 0ms no contexto
+      cands = self._buscar_ngram(historico, k_max=7)
+      usou_ngram = bool(cands)
+      if usou_ngram:
+        self.draft_lib.llm_forward(nxt, pos, 0)
+        if len(self.draft_kv_cache) == pos:
+          self.draft_kv_cache.append(nxt)
+        else:
+          self.draft_kv_cache = self.draft_kv_cache[:pos] + [nxt]
+      else:
+        # 2) Draft 0.6B-Q4_0 propoe k_dinamico tokens
+        cands = []
+        cur_d = nxt
+        max_k = min(k_dinamico, self.max_ctx - pos - 1, 7)
+        for j in range(max_k):
+          self.draft_lib.llm_forward(cur_d, pos + j, 1)
+          if len(self.draft_kv_cache) == pos + j:
+            self.draft_kv_cache.append(cur_d)
+          else:
+            self.draft_kv_cache = self.draft_kv_cache[: pos + j] + [cur_d]
+          cur_d = int(self.draft_lib.llm_sample_greedy())
+          cands.append(cur_d)
+          if cur_d in (TOK_ENDOFTEXT, TOK_IM_END):
+            break
+
+      if not cands:
+        self.lib.llm_forward(nxt, pos, 1)
+        self.kv_cache.append(nxt)
+        nxt = int(self.lib.llm_sample_greedy())
+        pos += 1
+        continue
+
+      # 3) Target 4B-Q8_0 verifica [nxt] + cands em uma passada batched
+      lote = [nxt] + cands
+      n_lote = len(lote)
+      arr = (ctypes.c_uint32 * n_lote)(*lote)
+      self.lib.llm_forward_batchN_logits(arr, n_lote, pos, self.spec_ptrs)
+      preds = [int(np.argmax(self.spec_bufs[k])) for k in range(n_lote)]
+
+      self.kv_cache.append(nxt)
+      acc = 0
+      parar = False
+      for k, cand in enumerate(cands):
+        if preds[k] == cand:
+          acc += 1
+          self.kv_cache.append(cand)
+          if usou_ngram:
+            self.draft_lib.llm_forward(cand, pos + k + 1, 0)
+            self.draft_kv_cache = self.draft_kv_cache[: pos + k + 1] + [cand]
+          if cand in (TOK_ENDOFTEXT, TOK_IM_END):
+            nxt = cand
+            parar = True
+            break
+          if len(saida) < max_tokens:
+            p_acc = self.decode_token(cand)
+            saida.append(p_acc)
+            historico.append(cand)
+            if VERBOSE_CONSOLE:
+              print(p_acc, end="", flush=True)
+            if on_token is not None:
+              on_token(p_acc)
+            ult = "".join(saida[-8:])
+            if "</tool_call>" in ult or "</tool_response>" in ult:
+              parar = True
+              break
+        else:
+          nxt = preds[k]
+          break
+      else:
+        nxt = preds[-1]
+
+      # Mantem draft_kv_cache alinhado ate pos + acc
+      self.draft_kv_cache = self.draft_kv_cache[: pos + acc + 1]
+
+      if acc == len(cands) and k_dinamico < 7:
+        k_dinamico += 1
+      elif acc == 0 and k_dinamico > 3:
+        k_dinamico -= 1
+
+      pos += acc + 1
+      if parar:
+        break
+
+    return saida
+
+
   def gerar_com_prefix_cache(
       self,
       prompt: str,
       max_tokens: int = 512,
-      temp: float = 0.2,
+      temp: float = 0.0,
       on_token=None,
   ) -> str:
     toks = self.encode_chatml(prompt)
-    limite_prompt = max(256, self.max_ctx - max_tokens - 16)
+    reserva_saida = min(int(max_tokens), 1024)
+    limite_prompt = max(256, self.max_ctx - reserva_saida - 16)
     if len(toks) > limite_prompt:
       # Preserva os primeiros 256 tokens (system) + cauda recente
       toks = toks[:256] + toks[-(limite_prompt - 256) :]
-      self.kv_cache = []
+      self.kv_cache = self.kv_cache[:256]
 
     prefixo_comum = 0
     lim = min(len(self.kv_cache), max(0, len(toks) - 1))
@@ -241,6 +470,18 @@ class FastAsmLLMEngine:
           flush=True,
       )
 
+    if temp <= 0.05 and last_ptr is not None and self._garantir_draft():
+      t1 = time.perf_counter()
+      saida = self._decode_especulativo(toks, pos, max_tokens, on_token=on_token)
+      dt_d = time.perf_counter() - t1
+      if VERBOSE_CONSOLE:
+        print(
+            f"\n[ASM-HTTP] Fim decode (Speculative): {len(saida)} toks em"
+            f" {dt_d:.2f}s ({len(saida)/max(dt_d, 1e-6):.2f} tok/s)",
+            flush=True,
+        )
+      return "".join(saida)
+
     saida = []
     t1 = time.perf_counter()
     for _ in range(max_tokens):
@@ -268,7 +509,8 @@ class FastAsmLLMEngine:
       if on_token is not None:
         on_token(pedaco)
 
-      if "</tool_call>" in "".join(saida[-6:]):
+      ultimos = "".join(saida[-8:])
+      if "</tool_call>" in ultimos or "</tool_response>" in ultimos:
         break
 
       last_ptr = self.lib.llm_forward(tid, pos, 1)
@@ -349,7 +591,7 @@ def formatar_mensagens_chatml(
                       "description": (
                           "Tarefa completa e explicita. Se envolver calculo"
                           " sobre valores ja conhecidos, inclua os numeros"
-                          " exatos na expressao (ex: calcular 100 + 200)."
+                          " exatos na expressao (ex: calcular A + B)."
                       ),
                   }
               },
@@ -359,63 +601,85 @@ def formatar_mensagens_chatml(
       ensure_ascii=False,
   )
 
+#  sys_base = (
+#      "Voce e o Qwen3, um assistente de IA local rodando em ambiente windows.\n"
+#      f"<tools>\n{schema_delegacao}\n</tools>\n"
+#      "Regras:\n"
+#      "1. Conversa geral ou duvidas conceituais ou perguntas cuja resposta ja"
+#      " esteja no contexto: responda diretamente em portugues sem chamar ferramentas.\n"
+#      "2. Perguntas sobre dados ainda nao presentes no contexto ou calculos"
+#      " aritmeticos: NAO calcule mentalmente no <think>, NAO sugira comandos"
+#      " e NAO escreva texto antes da tag; emita imediatamente APENAS:\n"
+#      f'<tool_call>\n{{"name": "{nome_tool}", "arguments": {{"tarefa":'
+#      ' "descricao objetiva do que obter ou calcular"}}}\n</tool_call>\n'
+#      "3. Ao receber <tool_response>, avalie os dados: se estiverem completos,"
+#      " responda em portugues; se faltarem dados, tente reformular a chamada"
+#      " uma vez; se a ferramenta falhar ou retornar erro, NUNCA invente"
+#      " valores e informe claramente o motivo da falha ao usuario."
+#  )
+  
   sys_base = (
       "Voce e o Qwen3, um assistente de IA local rodando em Assembly x86-64"
       " AVX2 em ambiente windows.\n"
       f"<tools>\n{schema_delegacao}\n</tools>\n"
       "Regras:\n"
-      "1. Conversa geral ou duvidas conceituais: responda diretamente em"
-      " portugues.\n"
-      "2. Perguntas que dependam de dados reais desta maquina ou de calculos"
-      " aritmeticos: NAO calcule mentalmente no <think>, NAO sugira comandos"
-      " e NAO escreva texto antes da tag; emita imediatamente APENAS:\n"
+      "1. QUALQUER calculo aritmetico (soma, subtracao, multiplicacao,"
+      " divisao, conversao): PROIBIDO calcular no <think>; emita"
+      " imediatamente APENAS:\n"
       f'<tool_call>\n{{"name": "{nome_tool}", "arguments": {{"tarefa":'
-      ' "descricao objetiva do que obter ou calcular"}}}\n</tool_call>\n'
-      "3. Ao receber <tool_response>, avalie os dados: se estiverem completos,"
-      " responda em portugues; se faltarem dados, tente reformular a chamada"
-      " uma vez; se a ferramenta falhar ou retornar erro, NUNCA invente"
-      " valores e informe claramente o motivo da falha ao usuario."
+      ' "calcular EXPRESSAO_NUMERICA_EXATA"}}}\n</tool_call>\n'
+      "2. Perguntas sobre dados ainda nao presentes no contexto: emita"
+      " imediatamente APENAS:\n"
+      f'<tool_call>\n{{"name": "{nome_tool}", "arguments": {{"tarefa":'
+      ' "descricao objetiva do que obter"}}}\n</tool_call>\n'
+      "3. Conversa geral ou perguntas de leitura/comparacao cuja resposta ja"
+      " esteja em [Saida do ultimo comando executado] e NAO envolva conta"
+      " matematica: responda diretamente em portugues sem chamar ferramentas.\n"
+      "4. Ao receber <tool_response>, avalie os dados: se estiverem completos,"
+      " responda em portugues; se a ferramenta falhar ou retornar erro, NUNCA"
+      " invente valores e informe claramente o motivo da falha."
   )
-   
-  ja_tem_tool_no_turno = any(m.get("role") == "tool" for m in messages)
-  if getattr(engine, "ultimo_resultado_tool", "") and not ja_tem_tool_no_turno:
-    sys_base += (
-        "\nUltimo dado obtido do sistema nesta sessao:\n"
-        f"{engine.ultimo_resultado_tool}\n"
-        "Regras sobre os dados acima:\n"
-        "- Se ja responderem a pergunta, responda diretamente em"
-        " portugues.\n"
-        "- Se o usuario pedir um calculo exato, chame executar_tarefa_local"
-        " passando em 'tarefa' SOMENTE a expressao numerica pura com os"
-        " numeros inteiros exatos na unidade pedida, sem dados extras"
-        " e sem valores aproximados, resumidos ou arredondados (ex: calcular"
-        " 345477312 + 643469504)."
-    )
 
 
   partes = [f"<|im_start|>system\n{sys_base}<|im_end|>\n"]
+  ja_tem_tool_no_turno = any(m.get("role") == "tool" for m in messages)
 
-  for m in messages:
-    role = m.get("role", "")
-    raw_txt = _extrair_texto(m.get("content"))
-    content = re.sub(
-        r"<(system-reminder|environment|project-context|instructions|attached_files|tools)>.*?</\1>",
-        "",
-        raw_txt,
-        flags=re.DOTALL,
-    ).strip()
-    if len(content) > 1000:
-      content = content[-1000:].strip()
+  # Pega apenas a ultima pergunta do usuario (ignora historico inchado do cliente)
+  ultima_pergunta = ""
+  for m in reversed(messages):
+    if m.get("role") == "user":
+      raw_txt = _extrair_texto(m.get("content"))
+      txt = re.sub(
+          r"<(system-reminder|environment|project-context|instructions|attached_files|tools)>.*?</\1>",
+          "",
+          raw_txt,
+          flags=re.DOTALL,
+      ).strip()
+      if (
+          txt
+          and not txt.lower().startswith("@agente")
+          and "continue from where you left off" not in txt.lower()
+      ):
+        ultima_pergunta = txt
+        break
 
-    if role == "system":
-      continue
-    elif role == "user" and content:
-      partes.append(f"<|im_start|>user\n{content}<|im_end|>\n")
-    elif role == "assistant":
-      tcs = m.get("tool_calls") or []
-      if tcs:
+  ultimo_dado = getattr(engine, "ultimo_resultado_tool", "")
+  if ultimo_dado and not ja_tem_tool_no_turno:
+    trecho = ultimo_dado if len(ultimo_dado) <= 3000 else ultimo_dado[:3000]
+    ultima_pergunta += (
+        f"\n\n[Saida do ultimo comando executado]\n{trecho}"
+    )
+
+  if ultima_pergunta:
+    partes.append(f"<|im_start|>user\n{ultima_pergunta}<|im_end|>\n")
+
+  # Se estiver na 2a passada do turno, anexa apenas o tool_call e o tool_response atuais
+  if ja_tem_tool_no_turno:
+    for m in messages:
+      role = m.get("role", "")
+      if role == "assistant" and m.get("tool_calls"):
         tc_blocks = []
-        for tc in tcs:
+        for tc in m["tool_calls"]:
           fn = tc.get("function", {})
           args = fn.get("arguments", "{}")
           if isinstance(args, str):
@@ -429,18 +693,14 @@ def formatar_mensagens_chatml(
         partes.append(
             f"<|im_start|>assistant\n<think>\n</think>\n{''.join(tc_blocks)}<|im_end|>\n"
         )
-      elif content:
-        partes.append(f"<|im_start|>assistant\n{content}<|im_end|>\n")
-    elif role == "tool":
-      partes.append(
-          f"<|im_start|>user\n<tool_response>\n{content}\n</tool_response><|im_end|>\n"
-      )
+      elif role == "tool":
+        content = _extrair_texto(m.get("content")).strip()
+        partes.append(
+            f"<|im_start|>user\n<tool_response>\n{content}\n</tool_response><|im_end|>\n"
+        )
 
   if ja_tem_tool_no_turno:
-    partes.append(
-        "<|im_start|>assistant\n<think>\nRecebi os dados da ferramenta."
-        " Vou comparar os valores para responder em portugues:\n"
-    )
+    partes.append("<|im_start|>assistant\n<think>\n</think>\n")
   elif permitir_reasoning:
     partes.append("<|im_start|>assistant\n<think>\n")
   else:
@@ -542,10 +802,12 @@ class OpenAIHandler(BaseHTTPRequestHandler):
     messages = req.get("messages", [])
     tools = req.get("tools")
     model_req = req.get("model", "qwen3-1.7b-asm")
-    max_tokens = int(
-        req.get("max_tokens") or req.get("max_completion_tokens") or 512
-    )
-    temp = float(req.get("temperature", 0.2))
+    max_tokens = min(
+        512,
+        int(req.get("max_tokens") or req.get("max_completion_tokens") or 512),
+    )  
+    raw_temp = req.get("temperature")
+    temp = float(raw_temp) if raw_temp is not None else 0.0
     stream = bool(req.get("stream", False))
 
     opts = req.get("options") if isinstance(req.get("options"), dict) else {}
@@ -581,7 +843,6 @@ class OpenAIHandler(BaseHTTPRequestHandler):
     ):
       eh_bg = True
       resposta_bg = "Sessao Local ASM"
-      engine.ultimo_resultado_tool = ""
     elif any(
         k in low
         for k in (
@@ -619,7 +880,10 @@ class OpenAIHandler(BaseHTTPRequestHandler):
         resposta_bg = (
             f"Erro ao delegar para o agente local na porta 8081: {e81}"
         )
-
+    
+    if len(messages) <= 2:
+      engine.ultimo_resultado_tool = ""
+    
     try:
       if stream:
         self.send_response(200)
@@ -636,9 +900,11 @@ class OpenAIHandler(BaseHTTPRequestHandler):
               "object": "chat.completion.chunk",
               "created": int(time.time()),
               "model": model_req,
-              "choices": [
-                  {"index": 0, "delta": delta_dict, "finish_reason": finish_reason}
-              ],
+              "choices": [{
+                  "index": 0,
+                  "delta": delta_dict,
+                  "finish_reason": finish_reason,
+              }],
           }
           with write_lock:
             self.wfile.write(
@@ -659,28 +925,62 @@ class OpenAIHandler(BaseHTTPRequestHandler):
         estado = {
             "em_think": True,
             "em_tool": False,
+            "emitiu_content": False,
             "buf_recente": "",
             "texto_total": [],
         }
 
         def _limpar_tags_xml(txt: str) -> str:
+          txt = re.sub(
+              r"<(?:tool_call|tool_response)>.*?</(?:tool_call|tool_response)>",
+              "",
+              txt,
+              flags=re.DOTALL,
+          )
           return re.sub(
               r"</?(?:think|thinking|thought|tool_call|tool_response)>", "", txt
           )
 
         def _emitir_conteudo_seguro(forcar_fim: bool = False):
           buf = _limpar_tags_xml(estado["buf_recente"])
-          if not forcar_fim and "<" in buf:
-            idx_lt = buf.rfind("<")
-            # Segura tag XML incompleta no final do buffer ate chegar '>'
-            if ">" not in buf[idx_lt:] and (len(buf) - idx_lt) < 25:
-              pronto, estado["buf_recente"] = buf[:idx_lt], buf[idx_lt:]
-              if pronto:
-                _enviar_delta({"content": pronto})
+          if not forcar_fim:
+            if "<tool_response>" in buf and "</tool_response>" not in buf:
+              estado["buf_recente"] = buf
               return
+            if "<" in buf:
+              idx_lt = buf.rfind("<")
+              if ">" not in buf[idx_lt:] and (len(buf) - idx_lt) < 25:
+                pronto, estado["buf_recente"] = buf[:idx_lt], buf[idx_lt:]
+                if pronto:
+                  if pronto.strip():
+                    estado["emitiu_content"] = True
+                  _enviar_delta({"content": pronto})
+                return
+          if "<tool_response>" in buf:
+            buf = buf.split("<tool_response>", 1)[0]
           estado["buf_recente"] = ""
           if buf:
+            if buf.strip():
+              estado["emitiu_content"] = True
             _enviar_delta({"content": buf})
+
+        def _extrair_fallback_do_think(bruto: str) -> str:
+          sem_tools = re.sub(
+              r"<(?:tool_call|tool_response)>.*?</(?:tool_call|tool_response)>",
+              "",
+              bruto,
+              flags=re.DOTALL,
+          )
+          limpo = _limpar_tags_xml(sem_tools).strip()
+          linhas = [
+              l.strip()
+              for l in limpo.splitlines()
+              if l.strip()
+              and not l.strip().startswith("{")
+              and '"executar_tarefa_local"' not in l
+              and '"arguments"' not in l
+          ]
+          return linhas[-1] if linhas else ""
 
         def _on_token(pedaco: str):
           estado["texto_total"].append(pedaco)
@@ -717,7 +1017,6 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             return
 
           _emitir_conteudo_seguro(forcar_fim=False)
-
         def _worker():
           try:
             with engine.lock:
@@ -732,6 +1031,7 @@ class OpenAIHandler(BaseHTTPRequestHandler):
                   on_token=_on_token,
               )
           except Exception as exc:
+            estado["emitiu_content"] = True
             _enviar_delta({"content": f"\nErro no motor ASM: {exc}"})
           finally:
             done_evt.set()
@@ -763,6 +1063,7 @@ class OpenAIHandler(BaseHTTPRequestHandler):
           msgs_turno = list(messages)
           calls_pendentes = tool_calls[:1]
           tarefas_executadas = set()
+          resultado_81 = ""
 
           for tentativa in range(2):
             args_dict = json.loads(calls_pendentes[0]["function"]["arguments"])
@@ -779,16 +1080,22 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             })
             resultado_81 = _delegar_para_8081(tarefa_str)
             engine.ultimo_resultado_tool = resultado_81
+            _enviar_delta({
+                "reasoning_content": (
+                    f"[Retorno Agente 8081]:\n{resultado_81}\n\n"
+                )
+            })
 
             msgs_turno.extend([
                 {"role": "assistant", "tool_calls": calls_pendentes},
                 {"role": "tool", "content": resultado_81},
             ])
             prompt_seguinte = formatar_mensagens_chatml(
-                msgs_turno, tools, permitir_reasoning=False
+                msgs_turno, tools, permitir_reasoning=True
             )
             estado["em_think"] = True
             estado["em_tool"] = False
+            estado["emitiu_content"] = False
             estado["buf_recente"] = ""
             estado["texto_total"] = []
 
@@ -816,23 +1123,13 @@ class OpenAIHandler(BaseHTTPRequestHandler):
                 continue
             break
 
-          if estado["buf_recente"] and not estado["em_tool"]:
-            _emitir_conteudo_seguro(forcar_fim=True)
-          _enviar_delta({}, finish_reason="stop")
-        elif tool_calls:
-          _enviar_delta({
-              "tool_calls": [
-                  {
-                      "index": i,
-                      "id": tc["id"],
-                      "type": "function",
-                      "function": tc["function"],
-                  }
-                  for i, tc in enumerate(tool_calls)
-              ]
-          })
-          _enviar_delta({}, finish_reason="tool_calls")
-        else:
+          estado["buf_recente"] = ""
+          if not estado["emitiu_content"]:
+            fb = _extrair_fallback_do_think("".join(estado["texto_total"]))
+            if fb:
+              _enviar_delta({"content": fb})
+            elif resultado_81:
+              _enviar_delta({"content": resultado_81})
           _enviar_delta({}, finish_reason="stop")
 
         with write_lock:
@@ -840,27 +1137,41 @@ class OpenAIHandler(BaseHTTPRequestHandler):
           self.wfile.flush()
         return
 
+      # Modo nao-streaming (stream=False)
       if eh_bg:
-        reasoning, conteudo, tool_calls = None, resposta_bg, []
-      else:
-        with engine.lock:
-          engine.garantir_configuracao(model_req=model_req, ctx_req=ctx_req)
-          prompt = formatar_mensagens_chatml(
-              messages, tools, permitir_reasoning=True
-          )
-          bruto = engine.gerar_com_prefix_cache(
-              prompt, max_tokens=max_tokens, temp=temp
-          )
-          reasoning, conteudo, tool_calls = extrair_reasoning_e_tool_calls(
-              bruto, com_abertura_think=True
-          )
+        self._send_json(
+            200,
+            {
+                "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": model_req,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": resposta_bg},
+                    "finish_reason": "stop",
+                }],
+            },
+        )
+        return
 
-      finish_reason = "tool_calls" if tool_calls else "stop"
-      msg_obj = {"role": "assistant", "content": conteudo}
+      with engine.lock:
+        engine.garantir_configuracao(model_req=model_req, ctx_req=ctx_req)
+        prompt = formatar_mensagens_chatml(
+            messages, tools, permitir_reasoning=True
+        )
+        bruto = engine.gerar_com_prefix_cache(
+            prompt, max_tokens=max_tokens, temp=temp
+        )
+
+      reasoning, conteudo, tool_calls = extrair_reasoning_e_tool_calls(
+          bruto, com_abertura_think=True
+      )
+      msg_resp = {"role": "assistant", "content": conteudo}
       if reasoning:
-        msg_obj["reasoning_content"] = reasoning
+        msg_resp["reasoning_content"] = reasoning
       if tool_calls:
-        msg_obj["tool_calls"] = tool_calls
+        msg_resp["tool_calls"] = tool_calls
 
       self._send_json(
           200,
@@ -869,17 +1180,18 @@ class OpenAIHandler(BaseHTTPRequestHandler):
               "object": "chat.completion",
               "created": int(time.time()),
               "model": model_req,
-              "choices": [
-                  {
-                      "index": 0,
-                      "message": msg_obj,
-                      "finish_reason": finish_reason,
-                  }
-              ],
+              "choices": [{
+                  "index": 0,
+                  "message": msg_resp,
+                  "finish_reason": "tool_calls" if tool_calls else "stop",
+              }],
           },
       )
     except (ConnectionResetError, BrokenPipeError):
-      print("[ASM-HTTP] Cliente encerrou a conexao antes do fim.", flush=True)
+      print(
+          "[HTTP] Cliente encerrou a conexao antes do fim da resposta.",
+          flush=True,
+      )
 
 
 if __name__ == "__main__":
@@ -889,7 +1201,7 @@ if __name__ == "__main__":
   parser.add_argument(
       "--model",
       choices=["1.7b", "0.6b", "1.7b-q8", "0.6b-q8"],
-      default="1.7b",
+      default="1.7b-q4k",
       help="Modelo inicial: 1.7b (padrao), 0.6b, 1.7b-q8 ou 0.6b-q8",
   )
   parser.add_argument(
@@ -907,8 +1219,8 @@ if __name__ == "__main__":
   parser.add_argument(
       "--threads",
       type=int,
-      default=2,
-      help="Threads CPU (padrao: 2)",
+      default=4,
+      help="Threads CPU (padrao: 4)",
   )
   args = parser.parse_args()
 

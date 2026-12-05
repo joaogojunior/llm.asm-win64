@@ -19,7 +19,7 @@ extern CloseHandle
 extern WaitOnAddress
 extern WakeByAddressAll
 
-extern matmul_q8_0_range_any
+extern win64_matmul_range_any
 %if FAST_Q8
 extern quantize_x_q8_0
 extern gqa_attn_range
@@ -212,7 +212,7 @@ tp_init:
 %endif
     mov     r8, r14
     mov     r9, r15
-    call    matmul_q8_0_range_any
+    call    win64_matmul_range_any
     jmp     .job_done
 %if FAST_Q8
 .run_attn:
@@ -325,7 +325,7 @@ tp_matmul_q8_0:
 %endif
     xor     r8d, r8d
     mov     r9, rax
-    call    matmul_q8_0_range_any
+    call    win64_matmul_range_any
     jmp     .wait_workers
 %if FAST_Q8
 .main_attn:
@@ -364,7 +364,7 @@ tp_matmul_q8_0:
     mov     r9, rcx
     mov     rcx, r8
     xor     r8d, r8d
-    jmp     matmul_q8_0_range_any
+    jmp     win64_matmul_range_any
 
 %if FAST_Q8
 tp_gqa_attn:
