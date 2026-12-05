@@ -1,5 +1,24 @@
 <div align="center">
 
+> [!NOTE]
+> **Windows x64 Native Port (Unofficial Fork / Port)**
+> This is **not** the official upstream repository ([alesha-pro/llm.asm](https://github.com)). It is a native **Windows x64** port of the pure x86-64 AVX2 CPU inference engine (`01-qwen3-inference` & `shared/`), keeping the original upstream core files untouched while adding Windows-specific extensions and performance optimizations.
+>
+> *🇧🇷 **Nota:** Este **não** é o repositório oficial ([alesha-pro/llm.asm](https://github.com)), mas sim um port nativo para **Windows x64** com os recursos adicionais abaixo.*
+
+### Windows x64 Port Features / Recursos Adicionados
+
+- **Native Win64 DLL (`llm_core.dll`):** Pure x86-64 NASM bridge using native Windows APIs (`VirtualAlloc`, `CreateThread`, `WaitOnAddress` in `syscalls_win64.asm`, `threads_win64.asm`, and `dll_exports_win64.asm`) with zero C runtime (`libc`) or external dependencies.
+- **2-Row Unrolled AVX2 `Q4_0` Kernel (`matmul_win64_2row.asm`):** Custom AVX2 matrix multiplication module that processes two weight rows simultaneously while sharing quantized activations in YMM registers (+21% to +53% speedup on 2C/4T CPUs).
+- **Speculative Decoding (`N-Gram + Batch=8`):** Zero-latency prompt N-gram lookup combined with a `0.6B-Q4_0` draft model and batched `lm_head` verification (`llm_forward_batchN_logits`), delivering up to **1.61x speedup** with 100% bit-exact greedy parity on `Qwen3-4B-Q8_0`.
+- **Prefix KV-Cache & Snapshots:** Incremental prefix reuse and memory snapshot APIs (`llm_save_kv` / `llm_load_kv`) to avoid redundant prompt prefill across turns.
+- **Dual OpenAI-Compatible HTTP Servers (`8080` & `8081`):** Local orchestrator (`server_openai_http.py`) and standalone tool-execution agent (`server_agente_standalone.py`) ready for OpenCode or any OpenAI client, with one-click startup (`iniciar_servidores.bat`).
+- **Multi-Quantization Exporter & Benchmarks:** Direct SafeTensors-to-`.asmbin` exporter (`exportar_quantizacoes.py` supporting `Q4_0`, `Q4_K`, and `Q8_0` across `0.6B`, `1.7B`, and `4B`) plus automated benchmark suites (`benchmark_modelos.py` and `test_speculative.py`).
+
+*(See [`README_WIN64.md`](README_WIN64.md) for Windows build and usage instructions.)*
+
+---
+
 # llm.asm
 
 **AI where it doesn't belong: bare metal, Ring `-1` hypervisors, and Linux kernel eBPF.**  
