@@ -10,6 +10,7 @@ import threading
 import time
 import uuid
 import argparse
+import sys
 
 BASE_DIR = Path(__file__).resolve().parent
 DLL_PATH = BASE_DIR / "build_win64" / "llm_core.dll"
@@ -244,7 +245,10 @@ class AsmLLMEngine:
         if VERBOSE_CONSOLE:
           print(pedaco, end="", flush=True)
 
-        if "</tool_call>" in "".join(saida[-6:]):
+        trecho_rec = "".join(saida[-8:])
+        if "</tool_call>" in trecho_rec:
+          break
+        if "````" in trecho_rec or "\n\n\n\n" in trecho_rec:
           break
         
         agora = time.perf_counter()
@@ -358,47 +362,57 @@ def tool_run_command(command: str) -> str:
     expr = cmd_limpo
     if expr.count("(") > expr.count(")"):
       expr += ")" * (expr.count("(") - expr.count(")"))
-    expr = expr.replace('"', '\\"')
-    cmd_limpo = f'python -c "{expr}"'
-  # No Windows cmd.exe, python -c '...' com aspas simples falha; converte para aspas duplas e fecha parenteses
+    proc = subprocess.run(
+        [sys.executable, "-c", expr],
+        capture_output=True,
+        text=False,
+        timeout=15,
+    )
   elif re.match(
-      r"^\s*python(?:\.exe)?\s+-c\s+'(.+)'\s*$", cmd_limpo, re.IGNORECASE
+      r'^\s*(?:python(?:\.exe)?|python3|py)\s+-c\s+(["\'])(.*)\1\\?"?\s*$',
+      cmd_limpo,
+      re.IGNORECASE | re.DOTALL,
   ):
     m_py = re.match(
-        r"^\s*python(?:\.exe)?\s+-c\s+'(.+)'\s*$", cmd_limpo, re.IGNORECASE
+        r'^\s*(?:python(?:\.exe)?|python3|py)\s+-c\s+(["\'])(.*)\1\\?"?\s*$',
+        cmd_limpo,
+        re.IGNORECASE | re.DOTALL,
     )
-    expr = m_py.group(1)
-    if expr.count("(") > expr.count(")"):
-      expr += ")" * (expr.count("(") - expr.count(")"))
-    expr = expr.replace('"', '\\"')
-    cmd_limpo = f'python -c "{expr}"'
-
-  # Detecta cmdlets ou sintaxe do PowerShell (ex: Get-ChildItem, $env:, | Where-Object, etc.)
-  eh_powershell = bool(
-      re.search(
-          r"(?:^|\s|\|)(?:Get-|Set-|Test-|Select-|Where-|Sort-|ForEach-|Measure-|Out-|New-|Remove-|Copy-|Move-|Invoke-|Start-|Stop-|Write-|Resolve-|Split-|Join-)[A-Za-z]+|\$env:|\$_",
-          cmd_limpo,
-          re.IGNORECASE,
-      )
-  )
-
-  if eh_powershell:
+    codigo_py = m_py.group(2).replace('\\"', '"').replace("\\'", "'")
+    if codigo_py.count("(") > codigo_py.count(")"):
+      codigo_py += ")" * (codigo_py.count("(") - codigo_py.count(")"))
     proc = subprocess.run(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            cmd_limpo,
-        ],
+        [sys.executable, "-c", codigo_py],
         capture_output=True,
         text=False,
         timeout=15,
     )
   else:
-    proc = subprocess.run(
-        cmd_limpo, shell=True, capture_output=True, text=False, timeout=15
+    # Detecta cmdlets ou sintaxe do PowerShell (ex: Get-ChildItem, $env:, | Where-Object, etc.)
+    eh_powershell = bool(
+        re.search(
+            r"(?:^|\s|\|)(?:Get-|Set-|Test-|Select-|Where-|Sort-|ForEach-|Measure-|Out-|New-|Remove-|Copy-|Move-|Invoke-|Start-|Stop-|Write-|Resolve-|Split-|Join-)[A-Za-z]+|\$env:|\$_",
+            cmd_limpo,
+            re.IGNORECASE,
+        )
     )
+    if eh_powershell:
+      proc = subprocess.run(
+          [
+              "powershell.exe",
+              "-NoProfile",
+              "-NonInteractive",
+              "-Command",
+              cmd_limpo,
+          ],
+          capture_output=True,
+          text=False,
+          timeout=15,
+      )
+    else:
+      proc = subprocess.run(
+          cmd_limpo, shell=True, capture_output=True, text=False, timeout=15
+      )
 
   out = (proc.stdout or b"").decode("cp850", errors="replace")
   err = (proc.stderr or b"").decode("cp850", errors="replace")
@@ -476,23 +490,60 @@ TOOLS_DESC = "\n".join(
     for info in FERRAMENTAS_REGISTRY.values()
 )
 
+#SYS_CHATML_FIXO = (
+#       "<|im_start|>system\n"
+#       "Voce e um executor de ferramentas Windows. Sua UNICA tarefa e emitir"
+#       "imediatamente <tool_call> em JSON valido.\n"
+#       f"<tools>\n{TOOLS_DESC}\n</tools>\n"
+#       "Regras:\n"
+#       "1. Para listar pasta ou verificar arquivo, passe o caminho exato:\n"
+#       '<tool_call>\n{"name": "check_file_exists", "arguments": {"file_path":'
+#       ' "caminho_da_pasta"}}\n</tool_call>\n'
+#       "2. Para ler arquivo de texto, passe o caminho exato:\n"
+#       '<tool_call>\n{"name": "read_file", "arguments": {"file_path":'
+#       ' "caminho_do_arquivo"}}\n</tool_call>\n'
+#       "3. Para calculos matematicos, apenas componha uma expressao em Python"
+#       " usando aspas simples dentro de command e os numeros inteiros fornecidos"
+#       " no contexto, emitindo imediatamente com:\n"
+#       '<tool_call>\n{"name": "run_command", "arguments": {"command": "python -c'
+#       " 'print(EXPRESSAO_MATEMATICA)'\"}}\n</tool_call>\n"
+#       "4. Para sistema, rede, variaveis de ambiente ou programas no Windows"
+#       " (hostname, ipconfig, echo %VAR%, set, where, etc.), componha o"
+#       " comando de terminal e execute:\n"
+#       '<tool_call>\n{"name": "run_command", "arguments": {"command":'
+#       ' "COMANDO_SHELL"}}\n</tool_call>\n'
+#       "5. PROIBIDO responder sem <tool_call> ou apresentar resultados"
+#       " inventados ou simulados.\n"
+#       "<|im_end|>\n"
+#   )
+
 SYS_CHATML_FIXO = (
-    "<|im_start|>system\n"
-    "Voce e um executor Windows com acesso as ferramentas em <tools>:\n"
-    f"<tools>\n{TOOLS_DESC}\n</tools>\n"
-    "Regras:\n"
-    "1. Execute uma ferramenta usando o formato oficial:\n"
-    '<tool_call>\n{"name": "nome_da_ferramenta", "arguments": {"param":'
-    ' "valor"}}\n</tool_call>\n'
-    "2. Para calculos matematicos ou somas, use run_command com"
-    ' python -c "print(expressao)".\n'
-    "3. Assim que receber o resultado da ferramenta, pare imediatamente e"
-    " responda APENAS com os dados reais obtidos, sem fazer novas chamadas.\n"
-    "4. Se a ferramenta retornar erro, falha ou saida vazia, NUNCA invente ou"
-    " estime valores: repasse exatamente a mensagem de erro ou informe que"
-    " nenhum dado foi retornado.\n"
-    "<|im_end|>\n"
-)
+       "<|im_start|>system\n"
+       "Voce e um executor de ferramentas Windows. Sua UNICA tarefa e emitir"
+       "imediatamente <tool_call> em JSON valido.\n"
+       f"<tools>\n{TOOLS_DESC}\n</tools>\n"
+       "Regras:\n"
+       "1. Para listar pasta ou verificar arquivo, passe o caminho exato:\n"
+       '<tool_call>\n{"name": "check_file_exists", "arguments": {"file_path":'
+       ' "caminho_da_pasta"}}\n</tool_call>\n'
+       "2. Para ler arquivo de texto, passe o caminho exato:\n"
+       '<tool_call>\n{"name": "read_file", "arguments": {"file_path":'
+       ' "caminho_do_arquivo"}}\n</tool_call>\n'
+       "3. Para calculos matematicos, PROIBIDO fazer contas"
+       " step by step em <think>; apenas componha uma expressao unica em Python"
+       " usando aspas simples dentro de command e os numeros inteiros fornecidos"
+       " no contexto, emitindo imediatamente com:\n"
+       '<tool_call>\n{"name": "run_command", "arguments": {"command": "python -c'
+       " 'print(EXPRESSAO_MATEMATICA)'\"}}\n</tool_call>\n"
+       "4. Para sistema, rede, variaveis de ambiente ou programas no Windows"
+       " (hostname, ipconfig, echo %VAR%, set, where, etc.), componha o"
+       " comando de terminal e execute:\n"
+       '<tool_call>\n{"name": "run_command", "arguments": {"command":'
+       ' "COMANDO_SHELL"}}\n</tool_call>\n'
+       "5. PROIBIDO responder sem <tool_call> ou apresentar resultados"
+       " inventados ou simulados.\n"
+       "<|im_end|>\n"
+   )
 
 def chamar_ferramenta_mcp_externa(
     comando_servidor: list[str], tool_name: str, arguments: dict
@@ -546,7 +597,7 @@ def eh_requisicao_background_opencode(messages: list[dict]) -> bool:
 
 def executar_loop_agente_standalone(
     messages: list[dict],
-    max_tokens: int = 256,
+    max_tokens: int = 1024,
     temp: float = 0.0,
     max_passos: int = 4,
 ) -> str:
@@ -562,27 +613,36 @@ def executar_loop_agente_standalone(
   prompt_completo = (
       f"{SYS_CHATML_FIXO}"
       f"<|im_start|>user\n{ultima_tarefa}<|im_end|>\n"
-      "<|im_start|>assistant\n<think>\n</think>\n"
+      "<|im_start|>assistant\n<think>\n"
   )
 
   bruto = engine.gerar_com_prefix_cache(
       prompt_completo, max_tokens=max_tokens, temp=temp
   )
+  texto_sem_think = bruto.split("</think>")[-1] if "</think>" in bruto else bruto
   texto_sem_think = re.sub(
-      r"<think>.*?</think>", "", bruto, flags=re.DOTALL
+      r"<think>.*?</think>", "", texto_sem_think, flags=re.DOTALL
   ).strip()
 
-  blocos_json = re.findall(
-      r'(\{"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:\s*\{.*?\}\s*\})',
-      texto_sem_think,
-      re.DOTALL,
-  )
-
-  if blocos_json:
+  m_inicio = re.search(r'\{\s*"name"\s*:', texto_sem_think)
+  if m_inicio:
+    trecho_json = texto_sem_think[m_inicio.start() :]
     try:
-      call_obj = json.loads(blocos_json[0])
+      call_obj, _ = json.JSONDecoder().raw_decode(trecho_json)
       fn_name = call_obj.get("name", "")
       fn_args = call_obj.get("arguments", {})
+    except json.JSONDecodeError:
+      m_name = re.search(r'"name"\s*:\s*"([^"]+)"', trecho_json)
+      m_cmd = re.search(
+          r'"command"\s*:\s*"(.*?)"\s*\}\s*\}', trecho_json, re.DOTALL
+      )
+      if m_name and m_name.group(1) == "run_command" and m_cmd:
+        fn_name = "run_command"
+        fn_args = {"command": m_cmd.group(1)}
+      else:
+        return "Erro ao executar ferramenta: JSON invalido no <tool_call>."
+
+    try:
       if fn_name in FERRAMENTAS_REGISTRY:
         print(
             f"\n[AGENTE-EXEC] Executando {fn_name}({fn_args})...",
@@ -595,7 +655,6 @@ def executar_loop_agente_standalone(
       return f"Erro ao executar ferramenta: {exc}"
 
   return re.sub(r"</?tool_call>", "", texto_sem_think).strip()
-
 
 # ============================================================================
 # 4. Servidor HTTP OpenAI-Compatible (Zero Dependencias Externas)

@@ -411,12 +411,12 @@ class FastAsmLLMEngine:
   def gerar_com_prefix_cache(
       self,
       prompt: str,
-      max_tokens: int = 512,
+      max_tokens: int = 4096,
       temp: float = 0.0,
       on_token=None,
   ) -> str:
     toks = self.encode_chatml(prompt)
-    reserva_saida = min(int(max_tokens), 1024)
+    reserva_saida = min(int(max_tokens), 4096)
     limite_prompt = max(256, self.max_ctx - reserva_saida - 16)
     if len(toks) > limite_prompt:
       # Preserva os primeiros 256 tokens (system) + cauda recente
@@ -548,7 +548,7 @@ def _delegar_para_8081(tarefa: str) -> str:
           "model": "qwen3-0.6b-q8-agente",
           "messages": [{"role": "user", "content": tarefa}],
           "temperature": 0.0,
-          "max_tokens": 256,
+          "max_tokens": 1024,
           "stream": False,
       },
       ensure_ascii=False,
@@ -600,46 +600,60 @@ def formatar_mensagens_chatml(
       },
       ensure_ascii=False,
   )
-
-#  sys_base = (
-#      "Voce e o Qwen3, um assistente de IA local rodando em ambiente windows.\n"
-#      f"<tools>\n{schema_delegacao}\n</tools>\n"
-#      "Regras:\n"
-#      "1. Conversa geral ou duvidas conceituais ou perguntas cuja resposta ja"
-#      " esteja no contexto: responda diretamente em portugues sem chamar ferramentas.\n"
-#      "2. Perguntas sobre dados ainda nao presentes no contexto ou calculos"
-#      " aritmeticos: NAO calcule mentalmente no <think>, NAO sugira comandos"
-#      " e NAO escreva texto antes da tag; emita imediatamente APENAS:\n"
-#      f'<tool_call>\n{{"name": "{nome_tool}", "arguments": {{"tarefa":'
-#      ' "descricao objetiva do que obter ou calcular"}}}\n</tool_call>\n'
-#      "3. Ao receber <tool_response>, avalie os dados: se estiverem completos,"
-#      " responda em portugues; se faltarem dados, tente reformular a chamada"
-#      " uma vez; se a ferramenta falhar ou retornar erro, NUNCA invente"
-#      " valores e informe claramente o motivo da falha ao usuario."
-#  )
   
-  sys_base = (
-      "Voce e o Qwen3, um assistente de IA local rodando em Assembly x86-64"
-      " AVX2 em ambiente windows.\n"
-      f"<tools>\n{schema_delegacao}\n</tools>\n"
-      "Regras:\n"
-      "1. QUALQUER calculo aritmetico (soma, subtracao, multiplicacao,"
-      " divisao, conversao): PROIBIDO calcular no <think>; emita"
-      " imediatamente APENAS:\n"
-      f'<tool_call>\n{{"name": "{nome_tool}", "arguments": {{"tarefa":'
-      ' "calcular EXPRESSAO_NUMERICA_EXATA"}}}\n</tool_call>\n'
-      "2. Perguntas sobre dados ainda nao presentes no contexto: emita"
-      " imediatamente APENAS:\n"
-      f'<tool_call>\n{{"name": "{nome_tool}", "arguments": {{"tarefa":'
-      ' "descricao objetiva do que obter"}}}\n</tool_call>\n'
-      "3. Conversa geral ou perguntas de leitura/comparacao cuja resposta ja"
-      " esteja em [Saida do ultimo comando executado] e NAO envolva conta"
-      " matematica: responda diretamente em portugues sem chamar ferramentas.\n"
-      "4. Ao receber <tool_response>, avalie os dados: se estiverem completos,"
-      " responda em portugues; se a ferramenta falhar ou retornar erro, NUNCA"
-      " invente valores e informe claramente o motivo da falha."
-  )
+#  sys_base = (
+#      "Voce e o Qwen3, um assistente de IA local rodando em ambiente Windows.\n"
+#      f"<tools>\n{schema_delegacao}\n</tools>\n"
+#      "### Diretrizes de Raciocinio (<think>)\n"
+#      "- Antes de chamar uma ferramenta: pense em no maximo 1 frase curta,"
+#      " literal e objetiva. Nunca altere extensoes ou nomes fornecidos pelo"
+#      " usuario.\n"
+#      "- Ao analisar dados ja recebidos: raciocine o necessario para comparar"
+#      " todos os valores ate a ultima linha e responder com precisao.\n"
+#      "- Tarefa que envolva operacao matematica: PROIBIDO fazer contas mentais"
+#      " ou step by step; apenas extraia os valores inteiros exatos e delegue para"
+#      f" {nome_tool} detalhando \"calcular EXPRESSAO_MATEMATICA\".\n"
+#      "### Fases de Operacao\n"
+#      "1. **Resposta Direta (sem ferramenta):** Para duvidas gerais,"
+#      " explicacoes de codigo ou perguntas cuja resposta nao matematica ja"
+#      " esteja visivel em [Saida do ultimo comando executado], responda"
+#      " diretamente em portugues.\n"
+#      "2. **Delegacao (com ferramenta):** Para consultar arquivos/sistema,"
+#      " executar comandos, variaveis de ambiente ou realizar qualquer calculo"
+#      " aritmetico, emita imediatamente apos o <think> curto:\n"
+#      f'<tool_call>\n{{"name": "{nome_tool}", "arguments": {{"tarefa":'
+#      ' "descricao literal do que obter, executar ou calcular incluindo parametros"}}}\n</tool_call>\n'
+#      "3. **Sintese (<tool_response>):** Com os dados retornados, responda em"
+#      " portugues. Se faltar algum dado, reformule a chamada uma vez. Se"
+#      " houver erro, informe o motivo sem inventar valores."
+#  )
 
+  sys_base = (
+      "Voce e o Qwen3, um assistente de IA local rodando em ambiente Windows.\n"
+      f"<tools>\n{schema_delegacao}\n</tools>\n"
+      "### Diretrizes de Raciocinio (<think>)\n"
+      "- Antes de chamar uma ferramenta: pense em no maximo 1 frase curta,"
+      " literal e objetiva. Nunca altere extensoes ou nomes fornecidos pelo"
+      " usuario.\n"
+      "- Ao analisar dados ja recebidos: raciocine o necessario para comparar"
+      " todos os valores ate a ultima linha e responder com precisao.\n"
+      "- Tarefa que envolva operacao matematica: PROIBIDO fazer contas mentais"
+      " ou step by step; apenas extraia os valores inteiros exatos e delegue para"
+      f" {nome_tool} detalhando \"calcular EXPRESSAO_MATEMATICA\".\n"
+      "### Fases de Operacao\n"
+      "1. **Resposta Direta (sem ferramenta):** Para duvidas gerais,"
+      " explicacoes de codigo ou perguntas cuja resposta nao matematica ja"
+      " esteja visivel em [Saida do ultimo comando executado], responda"
+      " diretamente em portugues.\n"
+      "2. **Delegacao (com ferramenta):** Para consultar arquivos/sistema,"
+      " executar comandos, variaveis de ambiente ou realizar qualquer calculo"
+      " aritmetico, emita imediatamente apos o <think> curto:\n"
+      f'<tool_call>\n{{"name": "{nome_tool}", "arguments": {{"tarefa":'
+      ' "descricao literal do que obter, executar ou calcular incluindo parametros"}}}\n</tool_call>\n'
+      "3. **Sintese (<tool_response>):** Com os dados retornados, responda em"
+      " portugues. Se faltar algum dado, reformule a chamada uma vez. Se"
+      " houver erro, informe o motivo sem inventar valores."
+  )
 
   partes = [f"<|im_start|>system\n{sys_base}<|im_end|>\n"]
   ja_tem_tool_no_turno = any(m.get("role") == "tool" for m in messages)
@@ -664,12 +678,28 @@ def formatar_mensagens_chatml(
         break
 
   ultimo_dado = getattr(engine, "ultimo_resultado_tool", "")
-  if ultimo_dado and not ja_tem_tool_no_turno:
+  low_perg = ultima_pergunta.lower()
+  ref_anterior = any(
+      k in low_perg
+      for k in (
+          "mesma saida",
+          "mesma saída",
+          "ultimo comando",
+          "último comando",
+          "resultado anterior",
+          "esse resultado",
+          "desses arquivos",
+          "esses arquivos",
+          "lista acima",
+          "dados acima",
+          "anteriores",
+      )
+  )
+  if ultimo_dado and not ja_tem_tool_no_turno and ref_anterior:
     trecho = ultimo_dado if len(ultimo_dado) <= 3000 else ultimo_dado[:3000]
     ultima_pergunta += (
         f"\n\n[Saida do ultimo comando executado]\n{trecho}"
     )
-
   if ultima_pergunta:
     partes.append(f"<|im_start|>user\n{ultima_pergunta}<|im_end|>\n")
 
@@ -799,12 +829,29 @@ class OpenAIHandler(BaseHTTPRequestHandler):
     length = int(self.headers.get("Content-Length", 0))
     req = json.loads(self.rfile.read(length).decode("utf-8"))
 
-    messages = req.get("messages", [])
+    raw_messages = req.get("messages", [])
+    messages = []
+    pular_prox_assist = False
+    for idx_m, m in enumerate(raw_messages):
+      eh_ultima = idx_m == len(raw_messages) - 1
+      if (
+          not eh_ultima
+          and m.get("role") == "user"
+          and _extrair_texto(m.get("content")).strip().lower().startswith("@agente")
+      ):
+        pular_prox_assist = True
+        continue
+      if pular_prox_assist and m.get("role") == "assistant":
+        pular_prox_assist = False
+        continue
+      pular_prox_assist = False
+      messages.append(m)
+    
     tools = req.get("tools")
     model_req = req.get("model", "qwen3-1.7b-asm")
     max_tokens = min(
-        512,
-        int(req.get("max_tokens") or req.get("max_completion_tokens") or 512),
+        6144,
+        int(req.get("max_tokens") or req.get("max_completion_tokens") or 4096),
     )  
     raw_temp = req.get("temperature")
     temp = float(raw_temp) if raw_temp is not None else 0.0
@@ -1024,6 +1071,12 @@ class OpenAIHandler(BaseHTTPRequestHandler):
               prompt = formatar_mensagens_chatml(
                   messages, tools, permitir_reasoning=True
               )
+              #print(
+              #    "\n[DEBUG-PROMPT-8080]\n"
+              #    + prompt[-800:]
+              #    + "\n[/DEBUG-PROMPT-8080]\n",
+              #    flush=True,
+              #)
               engine.gerar_com_prefix_cache(
                   prompt,
                   max_tokens=max_tokens,
@@ -1059,7 +1112,7 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             "executar_tarefa_local" in t.get("function", t).get("name", "")
             for t in (tools or [])
         )
-        if tool_calls and not mcp_ativo_no_cliente:
+        if tool_calls:
           msgs_turno = list(messages)
           calls_pendentes = tool_calls[:1]
           tarefas_executadas = set()
@@ -1167,6 +1220,62 @@ class OpenAIHandler(BaseHTTPRequestHandler):
       reasoning, conteudo, tool_calls = extrair_reasoning_e_tool_calls(
           bruto, com_abertura_think=True
       )
+
+      if tool_calls and not mcp_ativo_no_cliente:
+        msgs_turno = list(messages)
+        calls_pendentes = tool_calls[:1]
+        tarefas_executadas = set()
+        traces = [reasoning] if reasoning else []
+
+        for tentativa in range(2):
+          args_dict = json.loads(calls_pendentes[0]["function"]["arguments"])
+          tarefa_str = args_dict.get("tarefa", "").strip()
+          if not tarefa_str or tarefa_str.lower() in tarefas_executadas:
+            break
+          tarefas_executadas.add(tarefa_str.lower())
+
+          traces.append(
+              f"[Orquestrador 8080 -> Agente 8081 ({tentativa + 1}):"
+              f" {tarefa_str}]"
+          )
+          resultado_81 = _delegar_para_8081(tarefa_str)
+          engine.ultimo_resultado_tool = resultado_81
+          traces.append(f"[Retorno Agente 8081]:\n{resultado_81}")
+
+          msgs_turno.extend([
+              {"role": "assistant", "tool_calls": calls_pendentes},
+              {"role": "tool", "content": resultado_81},
+          ])
+          prompt_seguinte = formatar_mensagens_chatml(
+              msgs_turno, tools, permitir_reasoning=True
+          )
+          with engine.lock:
+            bruto_turno = engine.gerar_com_prefix_cache(
+                prompt_seguinte, max_tokens=max_tokens, temp=temp
+            )
+
+          r_seg, c_seg, novas_calls = extrair_reasoning_e_tool_calls(
+              bruto_turno, com_abertura_think=True
+          )
+          if r_seg:
+            traces.append(r_seg)
+          conteudo = c_seg or resultado_81
+
+          if novas_calls and tentativa == 0:
+            nova_tarefa = (
+                json.loads(novas_calls[0]["function"]["arguments"])
+                .get("tarefa", "")
+                .strip()
+                .lower()
+            )
+            if nova_tarefa and nova_tarefa not in tarefas_executadas:
+              calls_pendentes = novas_calls[:1]
+              continue
+          break
+
+        reasoning = "\n\n".join(traces)
+        tool_calls = []
+
       msg_resp = {"role": "assistant", "content": conteudo}
       if reasoning:
         msg_resp["reasoning_content"] = reasoning
@@ -1201,8 +1310,8 @@ if __name__ == "__main__":
   parser.add_argument(
       "--model",
       choices=["1.7b", "0.6b", "1.7b-q8", "0.6b-q8"],
-      default="1.7b-q4k",
-      help="Modelo inicial: 1.7b (padrao), 0.6b, 1.7b-q8 ou 0.6b-q8",
+      default="1.7b-q8",
+      help="Modelo inicial: 1.7b-q8 (padrao), 0.6b, 1.7b ou 0.6b-q8",
   )
   parser.add_argument(
       "--ctx",
