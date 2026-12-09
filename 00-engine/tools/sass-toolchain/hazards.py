@@ -35,18 +35,22 @@ def operands(ins):
     tensor = name.startswith(("HMMA.", "IMMA.", "QMMA."))
     load = name.startswith(("LDG.", "LDS"))
     store = name.startswith(("STG.", "STS"))
-    xu = name.startswith(("F2I.", "I2FP.", "I2IP.", "F2FP.", "POPC"))
+    xu = name.startswith(("F2I.", "F2F.", "I2FP.", "I2IP.", "F2FP.", "POPC"))
     widths = {}
     if tensor:
-        widths.update(D=4, A=4, B=2, C=4)
+        if name.startswith("HMMA.884."):
+            widths.update(D=2, A=2, B=2, C=2)
+        else:
+            widths.update(D=4, A=4, B=2, C=4)
     if name.startswith(("IMAD.WIDE", "LDG.", "STG.")):
         widths["A" if load or store else "D"] = 2
         if not load and not store:
             widths["C"] = 2
     if load or store:
-        width = 4 if name.endswith(".128") else 2 if name.endswith(".64") else 1
+        parts = name.split(".")
+        width = 4 if "128" in parts else 2 if "64" in parts else 1
         if name.startswith("LDSM."):
-            width = int(name.split(".")[-1])
+            width = int(parts[-1])
         widths["B" if store else "D"] = width
     reads = writes = 0
     sources = []
@@ -83,7 +87,7 @@ def operands(ins):
         pipe = "OTHER_VARIABLE"
     else:
         pipe = "ALU"
-    accumulator = registers(f["C"], 4) if tensor else 0
+    accumulator = registers(f["C"], widths["C"]) if tensor else 0
     return Effects(pipe, reads, writes, sources, accumulator, malformed)
 
 
@@ -184,8 +188,9 @@ def audit(insns, all_entries=False):
             # or a non-MMA instruction still need the complete result.
             ordinary = effect.reads
             if effect.pipe in ("HMMA", "IMMA", "QMMA"):
+                w_a = 2 if name.startswith("HMMA.884.") else 4
                 ordinary = (ordinary & ~effect.accumulator |
-                            registers(ins.values["A"],4) | registers(ins.values["B"],2))
+                            registers(ins.values["A"],w_a) | registers(ins.values["B"],2))
             for regs in state[13:]:
                 if regs & ordinary:
                     report(ins, "tensor-latency",

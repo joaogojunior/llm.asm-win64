@@ -8,7 +8,7 @@
 ;         K f32 x, M * (K/2 + K/16) bytes of Q4_0 / Q4_K rows
 ; stdout: M f32 out (one call, rows 0..M)
 ;         M f32 out (two calls: rows 0..split, split..M)
-;         K/32 f32 activation scales, K/32 f32 xsum, K int8 activation codes
+;         K/32 f32 activation scales, K/32 f32 xsum (AVX2 only), K int8 activation codes
 ;         M*K f32 dequantized rows (Q4_0 only)
 ; Limits: K <= 16384, M*K <= 2^22.
 ; ============================================================================
@@ -17,6 +17,7 @@ bits 64
 default rel
 
 %include "constants.inc"
+%include "isa.inc"
 
 %define MAX_ELEMS (1 << 22)
 
@@ -29,7 +30,9 @@ extern matmul_q8_0_range
 extern dequant_row_q4_0
 extern q8_xq_ptr
 extern q8_xs_ptr
+%if !AVX1
 extern q8_xsum_ptr
+%endif
 
 section .text
 global _start
@@ -65,6 +68,13 @@ _start:
     lea     rdi, [rel hdr]
     mov     esi, 32
     call    read_all
+%if AVX1
+    cmp     qword [rel hdr + 24], 1
+    je      .format_ok
+    mov     edi, 2
+    call    sys_exit_group
+.format_ok:
+%endif
     mov     r12, [rel hdr]              ; M
     mov     r13, [rel hdr + 8]          ; K
     mov     r14, [rel hdr + 16]         ; split
@@ -151,11 +161,13 @@ _start:
     mov     rdx, r13
     shr     rdx, 3                      ; K/32 * 4
     call    sys_write_all
+%if !AVX1
     mov     edi, 1
     mov     rsi, [rel q8_xsum_ptr]
     mov     rdx, r13
     shr     rdx, 3
     call    sys_write_all
+%endif
     mov     edi, 1
     mov     rsi, [rel q8_xq_ptr]
     mov     rdx, r13

@@ -6,6 +6,7 @@ LD        := ld
 SHARED    := ../../../../shared
 BUILD     := build
 NASMFLAGS := -Werror -f elf64 -I. -I../../../runtime/http-server -I$(SHARED)
+NASMFLAGS += $(SASS_DEFINES)
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
 OBJS := \
@@ -20,20 +21,24 @@ OBJS := \
 	$(BUILD)/pretok.o \
 	$(BUILD)/math.o
 
-.PHONY: all clean test-hello test-gguf-cpu test-sampling
+.PHONY: all clean test-hello test-gguf-cpu test-sampling test-prefill-repeat test-fusion FORCE
 
 all: $(BUILD)/asm-llm-gpu
 
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/nvrm.o: nvrm.asm nvrm_consts.inc | $(BUILD)
+$(BUILD)/nvrm.o: nvrm.asm $(BUILD)/sass.flags nvrm_consts.inc qmd_v5_table.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/sampling.o: sampling.asm | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/kernels_sm86.o: kernels_sm86.asm kernels_sample_sm86.inc kernels_prefill_sm86.asm matvec_128.inc sass_sm86.inc q4k/sass_q4k_ext.inc q4k/kernels_q4k_sm86.asm q4k/kernels_q4k_prefill_sm86.asm q4k/kernels_q4k_dp4a_sm86.asm | $(BUILD)
+# Rebuild the kernel pack when SASS_DEFINES (e.g. -DSASS_SM120) changes.
+$(BUILD)/sass.flags: FORCE | $(BUILD)
+	@echo '$(SASS_DEFINES)' | cmp -s - $@ || echo '$(SASS_DEFINES)' > $@
+
+$(BUILD)/kernels_sm86.o: kernels_sm86.asm $(BUILD)/sass.flags kernels_sample_sm86.inc kernels_prefill_sm86.asm matvec_128.inc sass_sm86.inc q4k/sass_q4k_ext.inc q4k/kernels_q4k_sm86.asm q4k/kernels_q4k_prefill_sm86.asm q4k/kernels_q4k_dp4a_sm86.asm | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/gguf_loader.o: gguf_loader.asm gguf_consts.inc $(SHARED)/constants.inc | $(BUILD)
@@ -42,7 +47,7 @@ $(BUILD)/gguf_loader.o: gguf_loader.asm gguf_consts.inc $(SHARED)/constants.inc 
 $(BUILD)/tokenizer_gguf.o: tokenizer_gguf.asm pretokenizer.inc unicode_categories.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/gpu_model.o: gpu_model.asm gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/gpu_model.o: gpu_model.asm $(BUILD)/sass.flags gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/main.o: main.asm chat_io.inc $(SHARED)/constants.inc | $(BUILD)
@@ -81,6 +86,20 @@ test-hello: $(BUILD)/nvrm.o | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $(BUILD)/test_hello.o test_hello.asm
 	$(LD) $(LDFLAGS) -o $(BUILD)/test_hello $(BUILD)/nvrm.o $(BUILD)/test_hello.o
 	$(BUILD)/test_hello
+
+# SM120 decode fusions against the unfused path on synthetic data (RTX 50xx), a few seconds:
+#   make test-fusion SASS_DEFINES=-DSASS_SM120 [GPU=0]
+test-fusion: $(BUILD)/nvrm.o $(BUILD)/kernels_sm86.o $(BUILD)/syscalls.o | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $(BUILD)/test_fusion.o test_fusion.asm
+	$(LD) $(LDFLAGS) -o $(BUILD)/test_fusion $(BUILD)/nvrm.o $(BUILD)/kernels_sm86.o $(BUILD)/syscalls.o $(BUILD)/test_fusion.o
+	$(BUILD)/test_fusion $(GPU)
+
+# GPU smoke test: repeats the prompts behind PORTING_SM120.md 3.4-3.7, about 80 seconds:
+#   make test-prefill-repeat SASS_DEFINES=-DSASS_SM120 MODEL=Qwen3-4B-Q4_K_M.gguf [RUNS=40 TURNS=1000]
+test-prefill-repeat: RUNS ?= 40
+test-prefill-repeat: TURNS ?= 1000
+test-prefill-repeat: $(BUILD)/asm-llm-gpu
+	./test_prefill_repeat.sh $(BUILD)/asm-llm-gpu "$(MODEL)" $(RUNS) $(TURNS)
 
 clean:
 	rm -rf $(BUILD)

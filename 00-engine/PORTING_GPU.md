@@ -75,8 +75,8 @@ make iso MODEL=/path/to/Qwen3.5-0.8B-Q8_0.gguf TARGET=<your-target>
 - **ISA (`SM89`):** 100% binary-compatible with all 158 existing `SM86` kernels (verified 0 errors via `nvdisasm -b SM89`).
 
 ### NVIDIA Blackwell (`SM120` — RTX 5090 / 5080)
-- **Boot & GSP:** Uses **GSP-FMC** (direct RISC-V boot on GSP without SEC2 `BooterLoad`), Blackwell compute class (`0xCD97` / `0xC7C0` successor), and QMD v05_00.
-- **ISA (`SM120`):** New Blackwell SASS encodings + `tcgen05` / FP4/FP8 Tensor Core instructions.
+- **Boot & GSP:** Uses **GSP-FMC** (direct RISC-V boot on GSP without SEC2 `BooterLoad`), compute class `0xCEC0` (`BLACKWELL_COMPUTE_B`; `0xCD97` is the 3D class), copy class `0xCAB5`, and QMD v05_00.
+- **ISA (`SM120`):** New Blackwell SASS encodings + warp-level `mma.sync` FP4/FP6/FP8 Tensor Core instructions (`tcgen05` is `sm_100a`/`sm_103a` only). Linux-static port: [`PORTING_SM120.md`](PORTING_SM120.md).
 
 ### AMD RDNA 3 / CDNA (`gfx1100` / `gfx942`)
 - **Boot:** Load AMD firmware blobs (`psp`, `me`, `mec`, `sdma`, `rlc`) from ESP, initialize GART/GPUVM page tables, and dispatch AQL/PM4 compute packets directly to MEC ring + SDMA for weight uploads.

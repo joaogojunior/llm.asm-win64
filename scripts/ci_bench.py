@@ -46,9 +46,13 @@ def main():
             p = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
             out = p.stdout
             pf, dc, bn = PREFILL_RE.search(out), DECODE_RE.search(out), BANNER_RE.search(out)
-            if not (pf and dc):
-                print(out[-3000:])
-                sys.exit(f"bench run failed for {m} (round {r})")
+            if p.returncode != 0 or not (pf and dc):
+                for stream in (out, p.stderr):
+                    if stream:
+                        print(stream[-3000:].rstrip(), file=sys.stderr)
+                reason = (f"gen exited with status {p.returncode}" if p.returncode != 0
+                          else "missing prefill or decode stats")
+                sys.exit(f"bench run failed for {m} (round {r}): {reason}; serial log path: {log}")
             res[m]["pf"].append(float(pf.group(3)))
             res[m]["dc"].append(float(dc.group(3)))
             res[m]["cores"] = dc.group(4)

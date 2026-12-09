@@ -60,7 +60,7 @@ def parity():
                   "-c", "2048", "-p", question, "-st", "-rea", "off", "--temp", "0",
                   "--seed", "42", "-n", "48", "--simple-io", "--color", "off",
                   "--no-show-timings", "--no-warmup"])
-    expected = out.rsplit("> " + question + "\n\n", 1)[1].rsplit("\n\nExiting...", 1)[0]
+    expected = re.split(r"> " + re.escape(question) + r"\n\n?", out)[-1].rsplit("\n\nExiting...", 1)[0].rstrip("\n")
     expected_ids = ids(expected)
     for cache in ("--kv-fp16", "--kv-fp32"):
         for mode in ([], ["--pp-serial"]):
@@ -157,7 +157,7 @@ def warp():
                      "-c", "2048", "-p", question, "-st", "-rea", "off", "--temp", "0",
                      "-n", "32", "--simple-io", "--color", "off", "--no-show-timings",
                      "--no-warmup"])
-    expected = output.rsplit("> " + question + "\n\n", 1)[1].rsplit("\n\nExiting...", 1)[0]
+    expected = re.split(r"> " + re.escape(question) + r"\n\n?", output)[-1].rsplit("\n\nExiting...", 1)[0].rstrip("\n")
     actual, err = engine("--kv-fp16", "--tokens", "-p", question, "-n", "32")
     tokens = records(err, "Gen token IDs")[0]
     ref = ids(expected)

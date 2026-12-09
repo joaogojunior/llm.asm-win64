@@ -56,6 +56,7 @@ ldd build/asm-llm-gpu
 stat -c %s build/asm-llm-gpu
 make -C q4k clean && make -C q4k && make -C q4k verify-disasm
 python3 audit_sass.py q4k/build/kernels_q4k_sm86.o q4k/build/test_q4k_bench
+# SM120 build (SASS_DEFINES=-DSASS_SM120): add --sm120 to both audit commands
 ./q4k/build/test_q4k_bench --gpu 0 --test-only
 python3 verify_gguf.py MODEL.gguf /path/to/llama.cpp/build/bin --long
 python3 verify_gguf.py MODEL.gguf /path/to/llama.cpp/build/bin --only sampling

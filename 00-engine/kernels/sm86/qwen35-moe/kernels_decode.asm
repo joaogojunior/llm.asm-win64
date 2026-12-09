@@ -3115,6 +3115,9 @@ KERNEL %1
 %%merge:
 %if %4
     ; Each of 32 warps publishes its online numerator and normalizer.
+    ; Support batch >= 1 via bh = b * nhead + q_h (R3 = b, R2 = q_h).
+    S_MOV_C0 R14, 0x190, CTRL_ALU(6)
+    S_IMAD_R R2, R3, R14, R2, CTRL_ALU(6)
     S_IMAD_I R8, R48, 4, R1, CTRL_ALU(6)
     S_IMAD_I R8, R2, 32, R8, CTRL_ALU(6)
     S_MOV_C0 R4, 0x1a0, CTRL_ALU(1)

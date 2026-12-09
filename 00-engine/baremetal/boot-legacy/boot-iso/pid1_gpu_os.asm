@@ -2395,7 +2395,8 @@ scan_dir_for_models:
 .ent_lp:
     cmp     rbx, r14
     jae     .dents_lp
-    lea     rbp, [rel g_scan_dents + rbx]
+    lea     rbp, [rel g_scan_dents]
+    add     rbp, rbx
     movzx   eax, word [rbp + DIRENT_RECLEN]
     add     rbx, rax
     lea     rdi, [rbp + DIRENT_NAME]
@@ -2986,7 +2987,8 @@ inspect_gpu_procfs:
 .ent_lp:
     cmp     rbx, r14
     jae     .dents_lp
-    lea     rbp, [rel g_dents_buf + rbx]
+    lea     rbp, [rel g_dents_buf]
+    add     rbp, rbx
     movzx   eax, word [rbp + DIRENT_RECLEN]
     add     rbx, rax
     lea     rsi, [rbp + DIRENT_NAME]
@@ -3715,7 +3717,8 @@ cmd_do_lspci:
 .ent_lp:
     cmp     rbx, r13
     jae     .dents_lp
-    lea     rbp, [rel g_dents_buf + rbx]
+    lea     rbp, [rel g_dents_buf]
+    add     rbp, rbx
     movzx   eax, word [rbp + DIRENT_RECLEN]
     add     rbx, rax
     lea     rsi, [rbp + DIRENT_NAME]

@@ -11,6 +11,10 @@ default rel
 %include "constants.inc"
 %include "isa.inc"
 
+%ifndef FAST_Q8
+%define FAST_Q8 1
+%endif
+
 extern g_ctx
 extern sys_openat_wr
 extern sys_close
@@ -121,7 +125,7 @@ _start:
     jz      .chk_p
     inc     rbx
     cmp     rbx, r12
-    jae     .usage
+    jae     .err_missing_value
     mov     rax, [r13 + rbx*8]
     mov     [rel opt_model], rax
     jmp     .arg_next
@@ -134,7 +138,7 @@ _start:
     jz      .chk_n
     inc     rbx
     cmp     rbx, r12
-    jae     .usage
+    jae     .err_missing_value
     mov     rax, [r13 + rbx*8]
     mov     [rel opt_prompt], rax
     mov     dword [rel opt_has_prompt], 1
@@ -148,7 +152,7 @@ _start:
     jz      .chk_t
     inc     rbx
     cmp     rbx, r12
-    jae     .usage
+    jae     .err_missing_value
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
     mov     ecx, MAX_GEN_TOKENS         ; capacity of CTX_BUF_GEN
@@ -165,7 +169,7 @@ _start:
     jz      .chk_c
     inc     rbx
     cmp     rbx, r12
-    jae     .usage
+    jae     .err_missing_value
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
     mov     [rel opt_threads], rax
@@ -179,7 +183,7 @@ _start:
     jz      .chk_think
     inc     rbx
     cmp     rbx, r12
-    jae     .usage
+    jae     .err_missing_value
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
     mov     [rel opt_ctx_len], rax
@@ -211,7 +215,7 @@ _start:
     jz      .chk_temp
     inc     rbx
     cmp     rbx, r12
-    jae     .usage
+    jae     .err_missing_value
     mov     rax, [r13 + rbx*8]
     mov     [rel opt_tokens_csv], rax
     jmp     .arg_next
@@ -224,7 +228,7 @@ _start:
     jz      .chk_topp
     inc     rbx
     cmp     rbx, r12
-    jae     .usage
+    jae     .err_missing_value
     mov     rdi, [r13 + rbx*8]
     call    parse_f32
     vmovss  [rel opt_temp], xmm0
@@ -238,7 +242,7 @@ _start:
     jz      .chk_seed
     inc     rbx
     cmp     rbx, r12
-    jae     .usage
+    jae     .err_missing_value
     mov     rdi, [r13 + rbx*8]
     call    parse_f32
     vmovss  [rel opt_topp], xmm0
@@ -252,7 +256,7 @@ _start:
     jz      .chk_dump
     inc     rbx
     cmp     rbx, r12
-    jae     .usage
+    jae     .err_missing_value
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
     test    rax, rax
@@ -270,7 +274,7 @@ _start:
     jz      .chk_dump1
     inc     rbx
     cmp     rbx, r12
-    jae     .usage
+    jae     .err_missing_value
     mov     rax, [r13 + rbx*8]
     mov     [rel opt_dump_all], rax
     jmp     .arg_next
@@ -283,7 +287,7 @@ _start:
     jz      .chk_ptoks
     inc     rbx
     cmp     rbx, r12
-    jae     .usage
+    jae     .err_missing_value
     mov     rax, [r13 + rbx*8]
     mov     [rel opt_dump_logits], rax
     jmp     .arg_next
@@ -329,12 +333,17 @@ _start:
     lea     rsi, [rel flg_h]
     call    str_eq
     test    eax, eax
-    jnz     .usage
+    jnz     .help
     mov     rdi, r14
     lea     rsi, [rel flg_help]
     call    str_eq
     test    eax, eax
-    jnz     .usage
+    jnz     .help
+    lea     rsi, [rel msg_err_operand]
+    cmp     byte [r14], '-'
+    jne     .err_arg
+    lea     rsi, [rel msg_err_option]
+    jmp     .err_arg
 
 .arg_next:
     inc     rbx
@@ -373,6 +382,8 @@ _start:
     mov     ecx, [rel opt_raw]
     mov     r8d, [rel opt_think]
     call    tok_build_chat_prompt
+    test    rax, rax
+    js      .err_prompt_long            ; TOK_TOO_LONG
     mov     r12, rax                    ; r12 = n_prompt
     jmp     .have_prompt
 
@@ -433,6 +444,7 @@ _start:
     mov     r8d, [rel opt_think]
     call    tok_build_chat_prompt
     test    rax, rax
+    js      .err_prompt_long            ; TOK_TOO_LONG
     jz      .chat_loop
     mov     rdi, rax
     call    run_tokens
@@ -566,8 +578,14 @@ _start:
     call    tok_build_chat_prompt
     test    rax, rax
     jz      .chat_loop
+    js      .chat_long                  ; TOK_TOO_LONG (not with a line of g_line_buf)
     mov     rdi, rax
     call    run_tokens
+    jmp     .chat_loop
+.chat_long:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_prompt_long]
+    call    write_cstr
     jmp     .chat_loop
 
 .shutdown:
@@ -576,11 +594,30 @@ _start:
     xor     edi, edi
     call    sys_exit_group
 
+.err_missing_value:
+    lea     rsi, [rel msg_err_missing_value]
+.err_arg:
+    mov     edi, 2
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, r14
+    call    write_cstr
+    mov     edi, 2
+    lea     rsi, [rel msg_nl]
+    mov     edx, 1
+    call    sys_write_all
 .usage:
     mov     edi, 2
     lea     rsi, [rel msg_usage]
     call    write_cstr
     mov     edi, 1
+    call    sys_exit_group
+
+.help:
+    mov     edi, 1
+    lea     rsi, [rel msg_usage]
+    call    write_cstr
+    xor     edi, edi
     call    sys_exit_group
 
 .err_model:
@@ -597,6 +634,13 @@ _start:
 .err_prompt:
     mov     edi, 2
     lea     rsi, [rel msg_err_prompt]
+    call    write_cstr
+    mov     edi, 3
+    call    sys_exit_group
+
+.err_prompt_long:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_prompt_long]
     call    write_cstr
     mov     edi, 3
     call    sys_exit_group
@@ -1105,8 +1149,12 @@ msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
 msg_think_on:   db "[mode] think=1", 10, 0
 msg_think_off:  db "[mode] think=0", 10, 0
+msg_err_option: db "error: unknown option: ", 0
+msg_err_operand: db "error: unexpected argument: ", 0
+msg_err_missing_value: db "error: missing value for ", 0
 msg_err_model:  db "error: failed to load .asmbin model", 10, 0
 msg_err_prompt: db "error: empty prompt", 10, 0
+msg_err_prompt_long: db "error: prompt too long: its tokens do not fit in 8192 (MAX_PROMPT_TOKENS)", 10, 0
 %if AVX1
 msg_err_cpu:    db "error: CPU lacks AVX, SSSE3 or SSE4.1 support", 10, 0
 %else
@@ -1114,7 +1162,11 @@ msg_err_cpu:    db "error: CPU lacks AVX2, FMA or F16C support", 10, 0
 %endif
 msg_usage:
 %if AVX1
+%if FAST_Q8
+    db "asm-llm (pure x86-64 AVX1 Qwen3 Q8_0/Q4_0, zero libc)", 10
+%else
     db "asm-llm (pure x86-64 AVX1 Qwen3-0.6B Q8_0, zero libc)", 10
+%endif
 %else
     db "asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)", 10
 %endif
@@ -1135,7 +1187,8 @@ msg_usage:
     db "  --dump-all-logits <path> Dump float32 logits of every prompt position", 10
     db "  --print-tokens       Print prompt & generated token IDs to stderr", 10
     db "  --pretok             Split the prompt like the Qwen tokenizer before BPE", 10
-    db "  --no-batch           Prefill token by token (default: batches of 32)", 10, 0
+    db "  --no-batch           Prefill token by token (default: batches of 32)", 10
+    db "  -h, --help           Show this help", 10, 0
 
 section .bss
 alignb 8

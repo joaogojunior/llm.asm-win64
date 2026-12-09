@@ -17,6 +17,7 @@ LINUX_BINS := \
 	$(BIN)/asm-llm-server \
 	$(BIN)/llm-asm \
 	$(BIN)/asm-llm-gpu-os
+LINUX_BINS := $(filter-out $(addprefix $(BIN)/,$(UNPORTED_BINS)),$(LINUX_BINS))
 
 HAS_BAREMETAL := $(wildcard baremetal/drivers/$(GPU_DRIVER))
 CORE_BINS := $(LINUX_BINS) $(if $(HAS_BAREMETAL),$(BIN)/BOOTX64.EFI)
@@ -35,7 +36,7 @@ $(BIN):
 	mkdir -p $(BIN)
 
 $(BIN)/asm-llm-gpu: FORCE | $(BIN)
-	$(MAKE) -C $(KERNELS)/dense
+	$(MAKE) -C $(KERNELS)/dense SASS_DEFINES="$(SASS_DEFINES)"
 	cp -f $(KERNELS)/dense/build/asm-llm-gpu $@
 
 $(BIN)/qwen35: FORCE | $(BIN)
@@ -66,22 +67,18 @@ iso:
 	$(MAKE) -C baremetal iso TARGET=$(TARGET) GGUF="$(MODEL)" $(if $(OUT),ISO_OUT="$(OUT)",)
 
 extra: engine
-	$(MAKE) -C $(KERNELS)/dense/q4k
+	$(MAKE) -C $(KERNELS)/dense/q4k SASS_DEFINES="$(SASS_DEFINES)"
 	$(MAKE) -C $(RUNTIME)/scheduler
 	$(MAKE) -C $(KERNELS)/quant-lab
 	$(MAKE) -C baremetal/boot-legacy/boot-studio
 
-verify-static: engine
-	@for b in $(LINUX_BINS); do \
-		echo "=== $$b ==="; \
-		file "$$b"; \
-		! readelf -lW "$$b" | grep -q INTERP; \
-		readelf -lW "$$b" | grep GNU_STACK; \
-		! readelf -lW "$$b" | grep GNU_STACK | grep -q RWE; \
+verify-static: linux
+	@set -e; for b in $(LINUX_BINS); do \
+		echo "Checking $$b"; \
+		headers=$$(readelf -lW "$$b"); \
+		if echo "$$headers" | grep -q INTERP; then exit 1; fi; \
+		echo "$$headers" | grep -Eq 'GNU_STACK.* RW '; \
 	done
-ifneq ($(HAS_BAREMETAL),)
-	@file $(BIN)/BOOTX64.EFI
-endif
 
 verify-sass: $(BIN)/asm-llm-gpu $(BIN)/qwen35
 	python3 tools/sass-toolchain/sass.py verify --arch $(SASS_ARCH) $(if $(NVDISASM),--nvdisasm "$(NVDISASM)",) \

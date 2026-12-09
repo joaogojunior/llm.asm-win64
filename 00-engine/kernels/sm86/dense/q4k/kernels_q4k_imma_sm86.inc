@@ -122,7 +122,7 @@
 %if _s&1
     S_SHF_R_U32_I _r, _r, 4, CTRL_WAIT(2,6)
 %endif
-    S_LOP3_I _r, _r, 0x0f0f0f0f, LOP3_AND, CTRL_WAIT(2,6)
+    S_LOP3_I _r, _r, 0x0f0f0f0f, LOP3_AND, CTRL_WAIT(2,PAD120(6,(_r==3)))
     %assign _r _r+1
     %endrep
     S_IMMA_16832_S8 R8, R0, R4, RZ, CTRL_WAIT(1,6)

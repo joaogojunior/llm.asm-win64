@@ -9,7 +9,8 @@ QEMU boot smoke test for the asm-llm bare-metal OS (Phase 2), driven over serial
   sessions : check independent KV histories (requires CHAT_SESSIONS >= 2 build).
 
 Boots either -kernel/-initrd (default) or a GRUB ISO (--iso). Uses KVM when
-available (--accel kvm, -cpu host) or TCG (--accel tcg, -cpu max; very slow).
+available (--accel kvm, -cpu host), TCG (--accel tcg, -cpu max; very slow),
+or Windows Hypervisor Platform (--accel whpx, -cpu max -accel whpx,kernel-irqchip=off).
 
 Examples:
   scripts/test_qemu_boot.py gen --model models/qwen3-0.6b-q8_0.asmbin \
@@ -21,9 +22,9 @@ Exit status 0 = all assertions passed, 1 = assertion failed, 2 = usage/setup.
 import argparse
 import os
 import re
-import select
 import subprocess
 import sys
+import threading
 import time
 
 BANNER_RE = re.compile(
@@ -38,15 +39,20 @@ DECODE_RE = re.compile(
 
 
 def build_cmd(a):
-    cpu = "host" if a.accel == "kvm" else "max"
-    accel = ["-enable-kvm"] if a.accel == "kvm" else ["-accel", "tcg,thread=multi"]
-    cmd = ["qemu-system-x86_64", *accel, "-cpu", cpu, "-m", a.ram, "-smp", str(a.smp)]
+    if a.accel == "kvm":
+        cpu, accel = "host", ["-enable-kvm"]
+    elif a.accel == "whpx":
+        cpu, accel = "max", ["-accel", "whpx,kernel-irqchip=off"]
+    else:
+        cpu, accel = "max", ["-accel", "tcg,thread=multi"]
+    cmd = ["qemu-system-x86_64", *accel, "-cpu", a.cpu or cpu, "-m", a.ram, "-smp", str(a.smp)]
     if a.iso:
         cmd += ["-cdrom", a.iso, "-boot", "d"]
     else:
         cmd += ["-kernel", a.kernel, "-initrd", a.model]
         if a.mode == "gen":
-            cmd += ["-append", f'prompt="{a.prompt}" max_tokens={a.max_tokens} think=0 shutdown=1']
+            raw = " raw=1" if a.raw else ""
+            cmd += ["-append", f'prompt="{a.prompt}" max_tokens={a.max_tokens} think=0 shutdown=1{raw}']
         elif a.mode in ("single", "sessions"):
             cmd += ["-append", f"max_tokens={a.max_tokens} print_tokens=1"]
     if a.mode in ("single", "sessions"):
@@ -64,46 +70,79 @@ def build_cmd(a):
     return cmd
 
 
+class PipeReader:
+    """Collect a subprocess pipe on a background thread.
+
+    select() only accepts sockets on Windows, so the QEMU serial output is read
+    by a thread instead; the same code then runs on Linux and Windows.
+    """
+
+    def __init__(self, pipe, echo=False):
+        self.buf = bytearray()
+        self.eof = False
+        self._cond = threading.Condition()
+        self._fd = pipe.fileno()
+        self._echo = echo
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while True:
+            try:
+                data = os.read(self._fd, 65536)
+            except OSError:
+                data = b""
+            if self._echo and data:
+                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
+            with self._cond:
+                if data:
+                    self.buf.extend(data)
+                else:
+                    self.eof = True
+                self._cond.notify_all()
+            if not data:
+                return
+
+    def wait(self, pred, deadline):
+        """Wait until pred(buf) is true; False on EOF or at the deadline."""
+        with self._cond:
+            while not pred(self.buf):
+                left = deadline - time.time()
+                if self.eof or left <= 0:
+                    return False
+                self._cond.wait(min(left, 0.5))
+            return True
+
+    def size(self):
+        with self._cond:
+            return len(self.buf)
+
+    def data(self, start=0):
+        with self._cond:
+            return bytes(self.buf[start:])
+
+    def join(self, timeout=5):
+        self._thread.join(timeout)
+
+
 def run_qemu(cmd, goal, timeout):
     """Run QEMU, return (output bytes, goal_seen, exit code, elapsed)."""
     t0 = time.time()
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, bufsize=0)
-    buf, seen = b"", False
-    end = t0 + timeout
-    while time.time() < end:
-        r, _, _ = select.select([p.stdout], [], [], 0.5)
-        if r:
-            d = os.read(p.stdout.fileno(), 65536)
-            if not d:
-                break
-            sys.stdout.buffer.write(d)
-            sys.stdout.buffer.flush()
-            buf += d
-            if goal.search(buf):
-                seen = True
-                break
-        elif p.poll() is not None:
-            break
+    reader = PipeReader(p.stdout, echo=True)
+    seen = reader.wait(lambda b: goal.search(b) is not None, t0 + timeout)
     if seen:  # drain briefly: gen mode prints the stats lines just before poweroff
-        drain_end = time.time() + 3
-        while time.time() < drain_end:
-            r, _, _ = select.select([p.stdout], [], [], 0.2)
-            if r:
-                d = os.read(p.stdout.fileno(), 65536)
-                if not d:
-                    break
-                sys.stdout.buffer.write(d)
-                buf += d
-            elif p.poll() is not None:
-                break
+        reader.wait(lambda b: False, time.time() + 3)
     if p.poll() is None:
         p.kill()
     try:
         p.wait(timeout=10)
     except subprocess.TimeoutExpired:
         pass
-    return buf, seen, p.returncode, time.time() - t0
+    reader.join()
+    return reader.data(), seen, p.returncode, time.time() - t0
 
 
 GEN_TOKENS_RE = re.compile(rb"GEN_TOKENS:([0-9,]*)")
@@ -119,37 +158,44 @@ def run_repl(cmd, timeout, lines):
     """Boot the REPL, send each line, and return (serial log, per-line output, rc)."""
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, bufsize=0)
-    buf = bytearray()
+    reader = PipeReader(p.stdout)
 
     def wait_for(needle, start, deadline):
-        while needle not in buf[start:]:
-            left = deadline - time.time()
-            if left <= 0:
-                raise TimeoutError(
-                    f"timed out waiting for {needle!r}; serial tail={bytes(buf[-2000:])!r}"
-                )
-            ready, _, _ = select.select([p.stdout], [], [], min(left, 0.5))
-            if ready:
-                data = os.read(p.stdout.fileno(), 65536)
-                if not data:
-                    raise RuntimeError(
-                        f"QEMU exited early ({p.poll()}); serial tail={bytes(buf[-2000:])!r}"
-                    )
-                buf.extend(data)
+        if reader.wait(lambda b: needle in b[start:], deadline):
+            return
+        tail = reader.data()[-2000:]
+        if reader.eof:
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            raise RuntimeError(f"QEMU exited early ({p.poll()}); serial tail={tail!r}")
+        raise TimeoutError(f"timed out waiting for {needle!r}; serial tail={tail!r}")
+
+    def send(data):
+        # QEMU's stdio chardev on Windows drops bytes that arrive faster than the
+        # guest UART takes them, so type the line one byte at a time there.
+        if sys.platform != "win32":
+            p.stdin.write(data)
+            p.stdin.flush()
+            return
+        for i in range(len(data)):
+            p.stdin.write(data[i:i + 1])
+            p.stdin.flush()
+            time.sleep(0.005)
 
     try:
         wait_for(b"asm-llm> ", 0, time.time() + timeout)
         outputs = []
         for line in lines:
-            start = len(buf)
-            p.stdin.write(line.encode() + b"\n")
-            p.stdin.flush()
+            start = reader.size()
+            send(line.encode() + b"\n")
             wait_for(b"asm-llm> ", start, time.time() + timeout)
-            outputs.append(bytes(buf[start:]))
-        p.stdin.write(b"/quit\n")
-        p.stdin.flush()
+            outputs.append(reader.data(start))
+        send(b"/quit\n")
         p.wait(timeout=20)
-        return bytes(buf), outputs, p.returncode
+        reader.join()
+        return reader.data(), outputs, p.returncode
     finally:
         if p.poll() is None:
             p.terminate()
@@ -228,14 +274,18 @@ def main():
     ap.add_argument("--kernel", default="build/asm-llm-os.elf")
     ap.add_argument("--model", default="models/qwen3-0.6b-q8_0.asmbin")
     ap.add_argument("--iso", help="boot this GRUB ISO instead of -kernel/-initrd (banner mode only)")
-    ap.add_argument("--accel", choices=["kvm", "tcg"], default="kvm")
+    ap.add_argument("--accel", choices=["kvm", "tcg", "whpx"], default="kvm")
+    ap.add_argument("--cpu", help="QEMU CPU model (default: host for KVM, max otherwise)")
     ap.add_argument("--ram", default="2G")
     ap.add_argument("--smp", type=int, default=4)
-    ap.add_argument("--timeout", type=int, default=0, help="seconds (default: 120 kvm / 3600 tcg)")
+    ap.add_argument("--timeout", type=int, default=0, help="seconds (default: 120 kvm/whpx / 3600 tcg)")
     ap.add_argument("--prompt", default="Hello")
+    ap.add_argument("--raw", action="store_true", help="run the gen prompt without a chat template")
     ap.add_argument("--max-tokens", type=int, default=8)
     ap.add_argument("--expect-model", help="e.g. Qwen3-0.6B (exact banner model name)")
-    ap.add_argument("--expect-quant", help="e.g. Q8_0 or Q4_0 (exact banner weight type)")
+    ap.add_argument("--expect-quant", help="e.g. Q8_0 or Q4_0-all (exact banner weight type)")
+    ap.add_argument("--expect-isa", choices=["AVX2", "AVX1", "SSE2"], default="AVX2",
+                    help="instruction set shown on the CPU banner")
     ap.add_argument("--expect-text", help="substring the generated reply must contain")
     ap.add_argument("--sane-reply", action="store_true",
                     help="reply must contain >= 2 words and no control / U+FFFD chars (for lossy quants)")
@@ -245,6 +295,10 @@ def main():
 
     if a.iso and a.mode != "banner":
         ap.error("--iso supports banner mode only (the ISO's cmdline is fixed at build time)")
+    if a.accel == "whpx" and sys.platform not in ("win32", "cygwin", "msys"):
+        print(f"error: --accel whpx is only available on Windows (this host is {sys.platform!r})",
+              file=sys.stderr)
+        return 2
     for path in ([a.iso] if a.iso else [a.kernel, a.model]):
         if not os.path.isfile(path):
             print(f"error: missing file: {path}", file=sys.stderr)
@@ -252,7 +306,7 @@ def main():
     if a.accel == "kvm" and not os.access("/dev/kvm", os.R_OK | os.W_OK):
         print("error: --accel kvm but /dev/kvm is not accessible", file=sys.stderr)
         return 2
-    timeout = a.timeout or (120 if a.accel == "kvm" else 3600)
+    timeout = a.timeout or (3600 if a.accel == "tcg" else 120)
 
     cmd = build_cmd(a)
     print("CMD:", " ".join(cmd), flush=True)
@@ -261,6 +315,11 @@ def main():
         if a.log:
             with open(a.log, "wb") as f:
                 f.write(buf)
+        cpu = CPU_RE.search(buf)
+        isa = "AVX2+FMA" if a.expect_isa == "AVX2" else a.expect_isa
+        if not cpu or f"({isa},".encode() not in cpu.group(1):
+            print(f"[test] FAIL: CPU line does not report {a.expect_isa}")
+            return 1
         if a.mode == "single":
             print("[test] PASS: one-session build omits session commands; /new clears")
         else:
@@ -298,7 +357,8 @@ def main():
     check(c is not None, "banner has a CPU line")
     if c:
         print(f"[test] cpu: {c.group(1).decode(errors='replace').strip()}")
-        check(b"AVX2" in c.group(1), "CPU line reports AVX2")
+        isa = "AVX2+FMA" if a.expect_isa == "AVX2" else a.expect_isa
+        check(f"({isa},".encode() in c.group(1), f"CPU line reports {a.expect_isa}")
     s = SMP_RE.search(buf)
     check(s is not None and s.group(1) == s.group(2) and int(s.group(1)) == a.smp,
           f"all {a.smp} cores online")

@@ -450,8 +450,49 @@ ui_enter_chat_hdr:
     pop rbx
     ret
 
-; read_key_dual() -> polls COM1 serial AND PS/2 keyboard (scancode set 1), returns ASCII in al
+; Helper: wait up to 15 ms for next COM1 UART RX byte (non-starving RDTSC wait)
+; Returns al = byte, cf = 1 if received / cf = 0 on timeout
+com1_read_timeout:
+    push rbx
+    push rdx
+    call net_now_ms
+    mov rbx,rax
+.lp:
+    mov dx,0x3fd
+    in al,dx
+    test al,1
+    jnz .got
+    mov ecx,400
+.p:
+    pause
+    dec ecx
+    jnz .p
+    call net_now_ms
+    sub rax,rbx
+    cmp rax,15
+    jb .lp
+    clc
+    pop rdx
+    pop rbx
+    ret
+.got:
+    mov dx,0x3f8
+    in al,dx
+    stc
+    pop rdx
+    pop rbx
+    ret
+
+; read_key_dual() -> polls COM1 serial (incl. VT100 ESC sequences) AND PS/2
+; keyboard (scancode set 1 + 0xE0 arrows + F1-F3 + Tab + Esc + Ctrl+W).
+; Returns ASCII or virtual keycode (0x81..0x84 arrows, 0x91..0x93 F1..F3) in al.
+try_read_key_dual:
+    mov byte [key_nonblock],1
+    jmp read_key_dual.entry
+
 read_key_dual:
+    mov byte [key_nonblock],0
+.entry:
     push rbx
     push rdx
     push r12
@@ -463,7 +504,52 @@ read_key_dual:
     jz .chk_ps2
     mov dx,0x3f8
     in al,dx
-    jmp .done
+    cmp al,27                           ; ESC or VT100 escape sequence?
+    jne .done
+    ; Peek for VT100 sequence within 15 ms
+    call com1_read_timeout
+    jnc .ret_esc
+    cmp al,'['
+    je .vt_csi
+    cmp al,'O'
+    je .vt_ss3
+    jmp .ret_esc
+.vt_ss3:
+    call com1_read_timeout
+    jnc .ret_esc
+    cmp al,'P'
+    je .ret_f1
+    cmp al,'Q'
+    je .ret_f2
+    cmp al,'R'
+    je .ret_f3
+    jmp .ret_esc
+.vt_csi:
+    call com1_read_timeout
+    jnc .ret_esc
+    cmp al,'A'
+    je .ret_up
+    cmp al,'B'
+    je .ret_dn
+    cmp al,'C'
+    je .ret_rt
+    cmp al,'D'
+    je .ret_lt
+    cmp al,'1'
+    jne .poll
+    ; \x1b[11~ (F1), \x1b[12~ (F2), \x1b[13~ (F3)
+    call com1_read_timeout
+    jnc .ret_esc
+    mov bl,al
+    call com1_read_timeout              ; consume trailing '~'
+    cmp bl,'1'
+    je .ret_f1
+    cmp bl,'2'
+    je .ret_f2
+    cmp bl,'3'
+    je .ret_f3
+    jmp .poll
+
 .chk_ps2:
     ; 2. Check PS/2 keyboard output buffer full (bit 0 = 1, bit 5 AUX/mouse = 0)
     in al,0x64
@@ -473,7 +559,9 @@ read_key_dual:
     jnz .drain_aux
     in al,0x60
     cmp al,0xe0
-    je .poll
+    je .set_e0
+    cmp byte [ps2_e0],0
+    jne .handle_e0
     cmp al,0x2a                         ; Left Shift press
     je .sh_on
     cmp al,0x36                         ; Right Shift press
@@ -482,8 +570,27 @@ read_key_dual:
     je .sh_off
     cmp al,0xb6                         ; Right Shift release
     je .sh_off
+    cmp al,0x1d                         ; Ctrl press
+    je .ct_on
+    cmp al,0x9d                         ; Ctrl release
+    je .ct_off
     test al,0x80                        ; Ignore other key releases
     jnz .poll
+    cmp al,0x01                         ; Esc
+    je .ret_esc
+    cmp al,0x0f                         ; Tab
+    je .ret_tab
+    cmp al,0x3b                         ; F1
+    je .ret_f1
+    cmp al,0x3c                         ; F2
+    je .ret_f2
+    cmp al,0x3d                         ; F3
+    je .ret_f3
+    cmp byte [ps2_ctrl],0
+    je .ps2_norm
+    cmp al,0x11                         ; Ctrl+W
+    je .ret_ctrl_w
+.ps2_norm:
     cmp al,0x3a
     jae .poll
     movzx ebx,al
@@ -496,16 +603,73 @@ read_key_dual:
     test al,al
     jz .poll
     jmp .done
+.set_e0:
+    mov byte [ps2_e0],1
+    jmp .poll
+.handle_e0:
+    mov byte [ps2_e0],0
+    test al,0x80
+    jnz .poll
+    cmp al,0x48
+    je .ret_up
+    cmp al,0x50
+    je .ret_dn
+    cmp al,0x4b
+    je .ret_lt
+    cmp al,0x4d
+    je .ret_rt
+    jmp .poll
 .sh_on:
     mov byte [ps2_shift],1
     jmp .poll
 .sh_off:
     mov byte [ps2_shift],0
     jmp .poll
+.ct_on:
+    mov byte [ps2_ctrl],1
+    jmp .poll
+.ct_off:
+    mov byte [ps2_ctrl],0
+    jmp .poll
 .drain_aux:
     in al,0x60
     jmp .poll
+.ret_esc:
+    mov al,27
+    jmp .done
+.ret_tab:
+    mov al,9
+    jmp .done
+.ret_ctrl_w:
+    mov al,23
+    jmp .done
+.ret_up:
+    mov al,0x81
+    jmp .done
+.ret_dn:
+    mov al,0x82
+    jmp .done
+.ret_lt:
+    mov al,0x83
+    jmp .done
+.ret_rt:
+    mov al,0x84
+    jmp .done
+.ret_f1:
+    mov al,0x91
+    jmp .done
+.ret_f2:
+    mov al,0x92
+    jmp .done
+.ret_f3:
+    mov al,0x93
+    jmp .done
 .idle:
+    cmp byte [key_nonblock],0
+    je .idle_block
+    xor eax,eax
+    jmp .done
+.idle_block:
     ; Poll bare-metal NIC in guest RAM (0 VMEXITs!) for ~4 ms before touching
     ; COM1/PS2 I/O ports so QEMU's main I/O thread (tap/e1000) never starves!
     call net_now_ms

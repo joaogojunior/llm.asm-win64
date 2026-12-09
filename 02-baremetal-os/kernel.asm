@@ -17,6 +17,18 @@ default rel
 %include "isa.inc"
 %include "uefi_handoff.inc"
 
+%ifndef FAST_Q8
+%define FAST_Q8 1
+%endif
+%ifndef SSE2
+%define SSE2 0
+%endif
+%ifdef QWEN35
+%define REPORT_MODEL_ERROR
+%elif !SSE2 && (AVX1 || FAST_Q8 == 0)
+%define REPORT_MODEL_ERROR
+%endif
+
 %ifndef MAX_CHAT_SESSIONS
 %define MAX_CHAT_SESSIONS 1
 %endif
@@ -56,10 +68,21 @@ extern g_smp_total_cpus
 extern g_smp_online_cpus
 
 extern serial_init
+extern usb2ps2_init
 extern serial_putc
 extern vga_clear
 extern fb_init
 extern vga_set_color
+; optional token log (make TLOG=1); without it none of its hooks below exist
+%ifndef TLOG
+%define TLOG 0
+%endif
+%if TLOG
+extern tlogcmd
+extern tlogcmd_init
+extern tlogcmd_opt
+extern tlog_append
+%endif
 extern console_write
 extern console_write_cstr
 extern console_readline
@@ -78,7 +101,7 @@ extern highmem_alloc_test
 extern smp_init
 extern tp_shutdown
 extern model_init
-%ifdef QWEN35
+%ifdef REPORT_MODEL_ERROR
 extern g_model_err
 %endif
 extern transformer_forward
@@ -119,9 +142,6 @@ extern write_u64
 extern write_f64_2dp
 extern write_hex64_raw
 
-%ifndef SSE2
-%define SSE2 0
-%endif
 %if SSE2
 %include "sse2_compat.inc"
 %endif
@@ -132,6 +152,9 @@ extern write_hex64_raw
 section .text
 
 global kernel_main
+%if TLOG && MAX_CHAT_SESSIONS > 1
+global current_session
+%endif
 
 ; ============================================================================
 ; void kernel_main(void)
@@ -156,6 +179,8 @@ kernel_main:
 
     call    timer_init
     call    read_cpu_brand
+    mov     edi, [rel g_tsc_mhz]        ; calibrated by timer_init
+    call    usb2ps2_init                ; USB keyboard (xHCI) through the PS/2 byte path
 
     ; 2. Validate Multiboot 1 magic & extract module + cmdline
     cmp     dword [rel g_mb_magic], MB_BOOTLOADER_MAGIC
@@ -336,6 +361,14 @@ kernel_main:
     call    cpu_pm_init                 ; probe turbo/HWP/APERF
     call    cpu_pm_enable               ; default: performance policy. /turbo off still works.
 
+%if TLOG
+    ; 4.5 Token log ring (before model_init, which sizes its arena from what is left)
+    mov     rdi, [rel opt_max_tok]      ; headroom for the log's "nearly full" notice: one more turn
+    add     rdi, rdi
+    add     rdi, [rel opt_ctx_len]
+    call    tlogcmd_init
+
+%endif
     ; 5. Bind Qwen3 model zero-copy & allocate KV-cache / scratch arena
     mov     rdi, r13                    ; mod_start
     mov     rsi, r15                    ; mod_size
@@ -638,7 +671,7 @@ kernel_main:
     lea     rsi, [rel cmd_status]
     call    str_eq
     test    eax, eax
-    jz      .chk_more
+    jz      .chk_ext
     mov     edi, 1
     lea     rsi, [rel msg_status]
     call    write_cstr
@@ -661,6 +694,14 @@ kernel_main:
     lea     rsi, [rel msg_status_end]
     call    write_cstr
     jmp     .repl_loop
+
+.chk_ext:                               ; commands of the optional build
+%if TLOG
+    mov     rdi, r12                    ; /tlog ...
+    call    tlogcmd
+    test    eax, eax
+    jnz     .repl_loop
+%endif
 
     ; /more - continue a reply that was cut at max_tokens
 .chk_more:
@@ -881,7 +922,7 @@ kernel_main:
     jmp     .fatal
 .err_model:
     lea     rdi, [rel msg_err_model]
-%ifdef QWEN35
+%ifdef REPORT_MODEL_ERROR
     cmp     rax, -5                     ; unsupported or damaged model: model_check's own line
     jne     .fatal
     mov     rdi, [rel g_model_err]
@@ -1063,6 +1104,11 @@ run_inference:
     call    write_cstr
     jmp     .done
 .kv_prompt_ok:
+%if TLOG
+    mov     rdi, [rbp + CTX_BUF_PROMPT]  ; token log: the prompt tokens of this turn
+    mov     rsi, r12
+    call    tlog_append
+%endif
 
     ; Optional PROMPT_TOKENS output for automated exact verification
     cmp     dword [rel opt_print_toks], 0
@@ -1259,6 +1305,11 @@ run_inference:
 .after_kv_close:
     mov     rdi, [rel g_chat_pos]       ; release blocks past the kept history
     call    kv_trim
+%if TLOG
+    mov     rdi, [rbp + CTX_BUF_GEN]    ; token log: the tokens generated this turn
+    mov     rsi, r15
+    call    tlog_append
+%endif
 
     ; Optional GEN_TOKENS output for automated exact verification
     cmp     dword [rel opt_print_toks], 0
@@ -2673,11 +2724,25 @@ parse_cmdline:
     lea     rsi, [rel key_selftest]
     call    str_eq
     test    eax, eax
+%if TLOG
+    jz      .chk_ext_opt
+%else
     jz      .tok_lp
+%endif
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     mov     [rel opt_selftest], eax
     jmp     .tok_lp
+
+%if TLOG
+.chk_ext_opt:                           ; options of the optional build (unknown keys are ignored)
+%if TLOG
+    lea     rdi, [rel cmd_key_buf]      ; tlog= tlog_wrap=
+    lea     rsi, [rel cmd_val_buf]
+    call    tlogcmd_opt
+%endif
+    jmp     .tok_lp
+%endif
 
 .done:
     pop     r13
@@ -2731,9 +2796,17 @@ ban_qwen35:     db "Qwen3.5-2B", 0
 
 msg_prompt_lbl: db "Prompt: ", 0
 %if MAX_CHAT_SESSIONS > 1
-msg_repl_help:  db "Chat: /new /sessions /use N /status /tokens /more /clear /think /nothink /bench /clock /turbo /halt /reboot /help", 10
+msg_repl_help:  db "Chat: /new /sessions /use N /status /tokens"
+%if TLOG
+                db " /tlog"
+%endif
+                db " /more /clear /think /nothink /bench /clock /turbo /halt /reboot /help", 10
 %else
-msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens, /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /halt, /reboot, /help)", 10
+msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens"
+%if TLOG
+                db ", /tlog"
+%endif
+                db ", /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /halt, /reboot, /help)", 10
 %endif
                 db "/clock reports TSC vs effective MHz;  /turbo on|off enables or parks turbo/HWP", 10
                 db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0

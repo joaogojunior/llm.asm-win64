@@ -1,8 +1,8 @@
-# Phase 3: From-Scratch Mini-GPT Training & Inference in a 33 KB Pure x86-64 ELF
+# Phase 3: From-Scratch Mini-GPT Training & Inference in Pure x86-64
 
 A complete Transformer training and autoregressive inference engine written in **100% pure x86-64 NASM assembly**. **Zero Python, zero C, zero libc, zero libm, and zero runtime dependencies** are needed to train a language model from scratch and generate text from it.
 
-- **33,872 bytes (`33.1 KiB`)** stripped static Linux x86-64 ELF (`.text` = 28,945 B, `.rodata` = 4,299 B, `.bss` = 173,568 B `NOBITS`, zero dynamic libraries).
+- **Static Linux x86-64 ELF** with no dynamic libraries. The original benchmark build was 33,872 bytes (`33.1 KiB`) stripped.
 - **Modern Llama/GPT FP32 architecture:** auto-discovered character vocabulary, pre-norm RMSNorm, split-half RoPE (FP64-precomputed cos/sin tables), Causal Multi-Head Self-Attention, SwiGLU MLP, untied `tok_emb` and `lm_head`, and numerically stable Cross-Entropy Loss.
 - **Hand-written `6x16` AVX2+FMA FP32 SGEMM:** 12 YMM accumulators, zero stack traffic in the inner `k`-loop, supporting `NN`, `TN`, and `NT` layouts with disjoint tile parallelism over our zero-libc `clone()` + `futex()` thread pool (**bit-exact** across `1T..24T`).
 - **Full analytical backward pass + decoupled AdamW:** verified per-tensor against PyTorch CPU across all **21 parameter tensors** (`worst max_abs_diff = 3.35e-8`, `min cosine_sim = 1.0000000000`), global L2 gradient clipping, linear warmup + cosine LR decay, and `.gptckpt` binary checkpoints.
@@ -35,7 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinys
   -o data/tinyshakespeare.txt
 ```
 
-### 2. Build & Inspect the 33 KB Binary
+### 2. Build & Inspect the Binary
 
 From the repository root:
 
@@ -44,10 +44,9 @@ make train
 make train-check
 ```
 
-Expected ELF inspection output:
+Expected ELF inspection output includes:
 
 ```text
--rwxr-xr-x 1 user user 33872 build/asm-gpt-train
 build/asm-gpt-train: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, stripped
 There is no dynamic section in this file.
 ```
@@ -157,7 +156,7 @@ Captured from a real PTY (exact 80x24 cells, rendered via a single buffered `wri
 | `--hidden <int>` | `512` | SwiGLU MLP intermediate width (`FF`) |
 | `--batch <int>` | `16` | Batch size (`B`) |
 | `--seq <int>` | `128` | Context length (`T`). Each split used for training or validation needs at least `T + 1` bytes. |
-| `--steps <int>` | `1500` | Total optimization steps |
+| `--steps <int>` | `1500` | Planned total optimization steps for the LR schedule |
 | `--lr <float>` | `0.001` | Peak learning rate (linear warmup + cosine decay to 10%) |
 | `--wd <float>` | `0.1` | Decoupled AdamW weight decay (2D matrices only, 0.0 on 1D norms) |
 | `--grad-clip <float>` | `1.0` | Global L2 gradient norm clipping threshold (`0` disables) |
@@ -174,9 +173,67 @@ Captured from a real PTY (exact 80x24 cells, rendered via a single buffered `wri
 | `--temp <float>` | `0.8` | Sampling temperature (`0.0` = greedy) |
 | `--topp <float>` | `0.95` | Top-p nucleus sampling threshold |
 | `--save <path>` | none | Save binary `.gptckpt` checkpoint after training |
-| `--load <path>` | none | Load saved `.gptckpt` checkpoint (for resume or `--sample-only`) |
+| `--load <path>` | none | Load weights and vocabulary for a new training run or `--sample-only` |
+| `--save-state` | off | Include full training state in the file written by `--save` |
+| `--resume <path>` | none | Continue training from a `--save-state` checkpoint |
+| `--stop-after <int>` | planned total | Stop after this global step. Requires `--save-state` and `--save`. |
 | `--sample-only` | off | Skip training and generate from `--load` checkpoint |
 | `--dump-debug <dir>` | none | Dump initial weights, batch, step-0 grads, losses, LRs, and final weights for verification |
+
+---
+
+## Stop and resume training
+
+Set the LR schedule with `--steps` in the first command. Use `--stop-after` to
+write a checkpoint before the end of the schedule:
+
+```bash
+./build/asm-gpt-train --data data/tinyshakespeare.txt --steps 1500 \
+  --stop-after 400 --save checkpoints/step400.ckpt --save-state
+
+./build/asm-gpt-train --data data/tinyshakespeare.txt --resume checkpoints/step400.ckpt \
+  --save checkpoints/done.ckpt --save-state
+```
+
+The second command runs steps 401 through 1500. To split again, add another
+`--stop-after` between the completed step and the planned total. `--resume`
+restores model shape, batch size, AdamW settings, warmup, planned steps, and
+the actual thread count. Omit these flags and `--seed` when resuming. Full state
+checkpoints require a positive step total and warmup at most that total. A completed
+schedule has no remaining steps. Use ordinary `--load` to start a new schedule
+with fresh optimizer state, or to sample with `--sample-only`. Both old and
+extended checkpoints work with `--load`. The fixed batch `--dump-debug` mode
+does not support full state checkpoints.
+
+With the same trainer build, floating point behavior, and corpus bytes, a resumed
+run produces the same training batches, LR, optimizer updates, and final weights
+bit for bit as a continuous run. The corpus check covers the held-out 10% as
+well as the training split. Validation uses its own fixed RNG, and text sampling
+uses a seed derived from the global step. You can change their intervals without
+changing training. Timing and TUI history are local to each process.
+
+`--save-state` writes and syncs a private temporary file in the destination
+directory, then renames it over the target. A failed save leaves the existing
+checkpoint intact, including when `--resume` and `--save` use the same path.
+
+The v1 header, vocabulary, and weights form the file prefix. `--save-state`
+appends a little-endian `TRNS` v2 header (96 bytes) and two packed FP32 vectors
+of `n_params` entries each, first and second AdamW moments in weight order.
+The section header stores the corpus length and FNV-1a fingerprint, training
+RNG, both FP64 bias correction powers, planned steps, warmup, batch size,
+thread count, grad clip, peak LR, weight decay, and the number of completed
+updates. `--resume` requires the two headers to agree on the completed step
+and checks the exact size, state version, metadata bounds, and corpus
+fingerprint. The format does not check tensor contents or guarantee recovery
+after power loss.
+
+Run the comparison on two corpora and split schedules with:
+
+```bash
+make train
+python3 scripts/test_train_resume.py build/asm-gpt-train
+python3 scripts/test_train_checkpoint.py build/asm-gpt-train
+```
 
 ---
 

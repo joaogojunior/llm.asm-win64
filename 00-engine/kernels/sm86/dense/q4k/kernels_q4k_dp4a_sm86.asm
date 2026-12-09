@@ -163,8 +163,8 @@ k_rmsnorm_q8_1:
 
     S_SHF_R_U32_I       R23, R0, 5, CTRL_ALU(6)             ; warp = 0..31
     S_SHL_I             R23, R23, 2, CTRL_ALU(6)
-    S_STS               R23, 0, R18, CTRL_ALU(6), PRED_P5
-    S_BAR_SYNC          CTRL_ALU(6)
+    S_STS               R23, 0, R18, CTRL_RD(RB120(2), 6), PRED_P5
+    S_BAR_SYNC          CTRL_WAIT(WB120(4), 6)
 
     ; Warp 0 reduces all 32 warp sums in parallel via 1 LDS + 5 SHFL_BFLY!
     S_ISETP_U32_I       CMP_GE, P1, R0, 32, CTRL_YLD(13)
@@ -180,9 +180,9 @@ k_rmsnorm_q8_1:
     %endrep
     S_FFMA_R            R18, R18, R10, R9, CTRL_ALU(6)
     S_MUFU              MUFU_RSQ, R18, R18, CTRL_WR(1, 4)
-    S_STS               RZ, 0, R18, CTRL_WAIT(2, 6), PRED_P5
+    S_STS               RZ, 0, R18, CTRL_RD_WAIT(RB120(2), 2, 6), PRED_P5
 .rnq8_skip_t0:
-    S_BAR_SYNC          CTRL_ALU(6)
+    S_BAR_SYNC          CTRL_WAIT(WB120(4), 6)
     S_LDS               R18, RZ, 0, CTRL_WR(0, 4)           ; rrms
     S_S2R               R19, SR_CTAID_X, CTRL_WR(1,1)
     S_IMAD_I            R19, R19, 1024, R0, CTRL_WAIT(3,6)            ; output index
@@ -203,7 +203,7 @@ k_rmsnorm_q8_1:
 
     S_FMUL_R            R14, R14, R18, CTRL_WAIT(1, 6)
     S_FMUL_R            R14, R14, R15, CTRL_WAIT(2, 6)      ; v = x * rrms * w
-    S_STG_E             R30, 0, R14, CTRL_ALU(1)            ; write FP32 out_xb[off]
+    S_STG_E             R30, 0, R14, CTRL_RD(RB120(5), 1)   ; write FP32 out_xb[off]
 
     S_FMAX_ABS_R        R16, RZ, R14, CTRL_ALU(1)
     S_MOV_R             R17, R14, CTRL_ALU(4)
@@ -228,7 +228,7 @@ k_rmsnorm_q8_1:
     S_FMUL_I            R25, R25, F32_127, CTRL_WAIT(4, 6)
     S_FSEL_R            R25, R25, RZ, P2, CTRL_ALU(6)
 
-    S_FMUL_R            R14, R14, R25, CTRL_ALU(6)
+    S_FMUL_R            R14, R14, R25, CTRL_WAIT(WB120(32), 6) ; SM120: out_xb STG read R14
     S_F2I_S32_RN        R14, R14, CTRL_WR(0, 4)
     S_IMIN_S32_I        R14, R14, 127, CTRL_WAIT(1, 6)
     S_IMAX_S32_I        R14, R14, -127, CTRL_ALU(6)
@@ -337,10 +337,10 @@ k_rmsnorm_q8_1:
     S_IMAD_WIDE_U32_I   R8,  R21, (256 * %2),             R8,  CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R12, R21, (64  * %2),             R12, CTRL_ALU(1)
 %if %2 == 1
-    S_IADD3_I           %1, %1, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           %1, %1, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, %1, 0, CTRL_YLD(13)
 %else
-    S_IADD3_I           %1, %1, 4, RZ, CTRL_ALU(4)
+    S_IADD3_I           %1, %1, 4, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_R       CMP_LT, P1, %1, R22, CTRL_YLD(13)
 %endif
 %endmacro
@@ -427,7 +427,7 @@ k_matvec_q4_k_q8_1:
 
     %assign _d 16
     %rep 5
-        S_SHFL_BFLY     R20, R29, _d, CTRL_WR(1, 4)
+        S_SHFL_BFLY     R20, R29, _d, CTRL_WR_WAIT(1, WB120(2), 4)
         S_FADD_R        R29, R29, R20, CTRL_WAIT(2, 6)
         %assign _d (_d >> 1)
     %endrep
@@ -435,7 +435,7 @@ k_matvec_q4_k_q8_1:
     S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
-    S_MOV_C0            R6,  0x160, CTRL_ALU(1)
+    S_MOV_C0            R6,  0x160, CTRL_WAIT(WB120(1), 1)
     S_MOV_C0            R7,  0x164, CTRL_ALU(1)
     S_MOV_C0            R14, 0x184, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R6, R1, 4, R6, CTRL_ALU(6)
@@ -503,15 +503,15 @@ k_matvec_q4_k_q8_1_4w:
 .q4d4_reduce:
     %assign _d 16
     %rep 5
-        S_SHFL_BFLY     R20, R29, _d, CTRL_WR(1, 4)
+        S_SHFL_BFLY     R20, R29, _d, CTRL_WR_WAIT(1, WB120(2), 4)
         S_FADD_R        R29, R29, R20, CTRL_WAIT(2, 6)
         %assign _d (_d >> 1)
     %endrep
 
     S_ISETP_U32_I       CMP_EQ, P0, R0, 0, CTRL_YLD(13)
     S_SHL_I             R5, R23, 2, CTRL_ALU(6)
-    S_STS               R5, 0, R29, CTRL_ALU(4), PRED_P0
-    S_BAR_SYNC          CTRL_ALU(6)
+    S_STS               R5, 0, R29, CTRL_RD(RB120(4), 4), PRED_P0
+    S_BAR_SYNC          CTRL_WAIT(WB120(16), 6)
 
     S_ISETP_U32_I       CMP_NE, P0, R23, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
@@ -522,7 +522,7 @@ k_matvec_q4_k_q8_1_4w:
     S_LDS               R21, RZ, 4,  CTRL_WR(1, 1)
     S_LDS               R22, RZ, 8,  CTRL_WR(2, 1)
     S_LDS               R23, RZ, 12, CTRL_WR(3, 4)
-    S_MOV_C0            R6,  0x160, CTRL_ALU(1)
+    S_MOV_C0            R6,  0x160, CTRL_WAIT(WB120(1), 1)
     S_MOV_C0            R7,  0x164, CTRL_ALU(1)
     S_MOV_C0            R14, 0x184, CTRL_ALU(4)
     S_FADD_R            R29, R20, R21, CTRL_WAIT(15, 1)
@@ -545,6 +545,8 @@ k_matvec_q4_k_q8_1_4w:
 ;   grid = (ceil(M/8), 1, 1), block = 256, regs = 80.
 ;   c0[0x160] out_va, 0x168 w_gate_va, 0x170 xq_va, 0x178 M, 0x17c K,
 ;   0x180 row_stride, 0x188 w_up_va, 0x190 xds_va.
+;   SM120: 0x198 u32 quantize-output flag, 0x1a0 out xq_va, 0x1a8 out xds_va,
+;   0x1b0 block counters (see .q4sw8_q8).
 ;   Consecutive 256-weight blocks share one set of activation loads per
 ;   projection pair. Gate and Up accumulate independently in R29 and R44.
 ; ============================================================================
@@ -661,6 +663,17 @@ k_matvec_swiglu_q4_k_q8_1:
         %assign _d (_d >> 1)
     %endrep
 
+%ifdef SASS_SM120
+    ; c0[0x198] != 0: the down projection is K-quant. The rows are also
+    ; quantized to Q8_1 here (c0[0x1a0] xq_va, c0[0x1a8] xds_va) with
+    ; k_quant_q8_1_vec's layout, summation order and rounding, and the graph
+    ; omits that node. A 32-row Q8_1 block spans four CTAs: each CTA makes its
+    ; rows visible, counts itself in on the block's u32 at c0[0x1b0] (zero
+    ; between uses: ATOM.INC wraps 3 -> 0), and warp 0 of the fourth quantizes.
+    S_MOV_C0            R40, 0x198, CTRL_ALU(5)
+    S_ISETP_U32_I       CMP_NE, P3, R40, 0, CTRL_YLD(13)
+    S_BRA               .q4sw8_q8, PRED_P3, CTRL_ALU(5)
+%endif
     S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
@@ -679,6 +692,85 @@ k_matvec_swiglu_q4_k_q8_1:
     S_FMUL_R            R29, R29, R44, CTRL_ALU(6)
     S_STG_E             R6, 0, R29, CTRL_ALU(6)
     S_EXIT              PRED_PT, CTRL_ALU(5)
+%ifdef SASS_SM120
+.q4sw8_q8:
+    ; Every lane holds the reduced sums. Lane 0 stores the row; the whole warp
+    ; stays for the block quantize.
+    S_ISETP_U32_I       CMP_EQ, P0, R0, 0, CTRL_ALU(1)
+    S_MOV_C0            R6, 0x160, CTRL_ALU(1)
+    S_MOV_C0            R7, 0x164, CTRL_ALU(1)
+    S_MOV_I             R24, F32_NEG_80, CTRL_ALU(1)
+    S_MOV_I             R25, F32_POS_80, CTRL_ALU(1)
+    S_FMUL_I            R26, R29, F32_NEG_LOG2E, CTRL_ALU(6)
+    S_FMAX_R            R26, R26, R24, CTRL_ALU(6)
+    S_FMIN_R            R26, R26, R25, CTRL_ALU(6)
+    S_MUFU              MUFU_EX2, R26, R26, CTRL_WR(0, 4)
+    S_IMAD_WIDE_U32_I   R6, R1, 4, R6, CTRL_ALU(2)
+    S_FADD_I            R26, R26, F32_ONE, CTRL_WAIT(1, 6)
+    S_MUFU              MUFU_RCP, R26, R26, CTRL_WR(0, 4)
+    S_FMUL_R            R29, R29, R26, CTRL_WAIT(1, 6)
+    S_FMUL_R            R29, R29, R44, CTRL_ALU(6)
+    S_STG_E             R6, 0, R29, CTRL_ALU(1), PRED_P0
+    ; Release: the row reaches L2 before the CTA counts itself in.
+    S_MEMBAR_ALL_GPU    CTRL_ALU(6)
+    S_ERRBAR
+    S_CGAERRBAR         CTRL_ALU(6)
+    S_BAR_SYNC          CTRL_ALU(6)
+    S_LOP3_I            R40, R1, 7, LOP3_AND, CTRL_ALU(5)   ; warp = row & 7
+    S_ISETP_U32_I       CMP_NE, P1, R40, 0, CTRL_YLD(13)
+    S_EXIT              PRED_P1, CTRL_ALU(4)
+    S_MOV_C0            R42, 0x1b0, CTRL_ALU(1)             ; block counters
+    S_MOV_C0            R43, 0x1b4, CTRL_ALU(1)
+    S_SHF_R_U32_I       R41, R1, 5, CTRL_ALU(1)             ; blk = row >> 5
+    S_MOV_I             R45, 3, CTRL_ALU(5)
+    S_IMAD_WIDE_U32_I   R42, R41, 4, R42, CTRL_ALU(5)
+    S_ATOMG_E_INC_STRONG_GPU R46, R42, R45, CTRL_WR(0, 2), PRED_P0
+    S_SHFL_IDX          R47, R46, 0, CTRL_WR_WAIT(1, 1, 2)
+    S_ISETP_U32_I       CMP_NE, P1, R47, 3, CTRL_WAIT_YLD(2, 13)
+    S_EXIT              PRED_P1, CTRL_ALU(4)
+    ; Fourth CTA of the block: lane i quantizes row 32*blk + i, read from L2.
+    S_MOV_C0            R8,  0x160, CTRL_ALU(1)             ; out_va
+    S_MOV_C0            R9,  0x164, CTRL_ALU(1)
+    S_MOV_C0            R10, 0x1a0, CTRL_ALU(1)             ; xq_va
+    S_MOV_C0            R11, 0x1a4, CTRL_ALU(1)
+    S_MOV_C0            R12, 0x1a8, CTRL_ALU(1)             ; xds_va
+    S_MOV_C0            R13, 0x1ac, CTRL_ALU(1)
+    S_LOP3_I            R15, R1, 0xffffffe0, LOP3_AND, CTRL_ALU(5)
+    S_IADD3_R           R16, R15, R0, RZ, CTRL_ALU(5)       ; idx
+    S_IMAD_WIDE_U32_I   R8, R16, 4, R8, CTRL_ALU(5)
+    S_LDG_E_STRONG_GPU  R14, R8, 0, CTRL_WR(0, 1)           ; v = out[idx]
+    Q8_PAIR_OFFSET R18,R17,R16
+    S_IMAD_WIDE_U32_I   R10, R18, 1, R10, CTRL_ALU(1)       ; packed xq address
+    S_SHF_R_U32_I       R15, R16, 5, CTRL_ALU(6)            ; blk
+    S_IMAD_WIDE_U32_I   R12, R15, 8, R12, CTRL_ALU(4)       ; &xds[blk]
+    ; From here on k_quant_q8_1_vec's sequence.
+    S_FMAX_ABS_R        R16, RZ, R14, CTRL_WAIT(1, 1)
+    S_MOV_R             R17, R14, CTRL_ALU(4)
+    %assign _d 16
+    %rep 5
+        S_SHFL_BFLY     R18, R16, _d, CTRL_WR(0, 1)
+        S_SHFL_BFLY     R19, R17, _d, CTRL_WR(1, 4)
+        S_FMAX_R        R16, R16, R18, CTRL_WAIT(1, 1)
+        S_FADD_R        R17, R17, R19, CTRL_WAIT(2, 6)
+        %assign _d (_d >> 1)
+    %endrep
+    S_FMUL_I            R50, R16, F32_INV_127, CTRL_ALU(6)
+    S_F32_TO_F16_PACK   R49, R17, R50, CTRL_ALU(6)
+    S_F16_TO_F32_H0     R50, R49, CTRL_ALU(1)
+    S_F16_TO_F32_H1     R51, R49, CTRL_ALU(6)
+    S_FMUL_I            R51, R51, F32_EIGHTH, CTRL_ALU(6)
+    S_MUFU              MUFU_RCP, R20, R16, CTRL_WR(2, 1)
+    S_FSETP_R           CMP_GT, P2, R16, RZ, CTRL_ALU(4)
+    S_STG_E_64          R12, 0, R50, CTRL_ALU(1), PRED_P0   ; {d_x, s_x8}
+    S_FMUL_I            R20, R20, F32_127, CTRL_WAIT(4, 6)
+    S_FSEL_R            R20, R20, RZ, P2, CTRL_ALU(6)
+    S_FMUL_R            R14, R14, R20, CTRL_ALU(6)
+    S_F2I_S32_RN        R14, R14, CTRL_WR(0, 4)
+    S_IMIN_S32_I        R14, R14, 127, CTRL_WAIT(1, 6)
+    S_IMAX_S32_I        R14, R14, -127, CTRL_ALU(6)
+    S_STG_E_U8          R10, 0, R14, CTRL_ALU(6)
+    S_EXIT              PRED_PT, CTRL_ALU(5)
+%endif
     S_END_KERNEL
     S_Q4K_PAD_256
 
@@ -722,10 +814,10 @@ k_matvec_swiglu_q4_k_q8_1:
     S_IMAD_WIDE_U32_I   R8,  R28, (256 * %2),             R8,  CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R22, R28, (64  * %2),             R22, CTRL_ALU(1)
 %if %2 == 1
-    S_IADD3_I           %1, %1, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           %1, %1, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, %1, 0, CTRL_YLD(13)
 %else
-    S_IADD3_I           %1, %1, 4, RZ, CTRL_ALU(4)
+    S_IADD3_I           %1, %1, 4, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_R       CMP_LT, P1, %1, R45, CTRL_YLD(13)
 %endif
 %endmacro
@@ -949,15 +1041,15 @@ k_matvec_q6_k_q8_1_4w:
 .q6d4_reduce:
     %assign _d 16
     %rep 5
-        S_SHFL_BFLY     R20, R29, _d, CTRL_WR(1, 4)
+        S_SHFL_BFLY     R20, R29, _d, CTRL_WR_WAIT(1, WB120(2), 4)
         S_FADD_R        R29, R29, R20, CTRL_WAIT(2, 6)
         %assign _d (_d >> 1)
     %endrep
 
     S_ISETP_U32_I       CMP_EQ, P0, R0, 0, CTRL_YLD(13)
-    S_SHL_I             R5, R44, 2, CTRL_ALU(6)
-    S_STS               R5, 0, R29, CTRL_ALU(4), PRED_P0
-    S_BAR_SYNC          CTRL_ALU(6)
+    S_SHL_I             R5, R44, 2, CTRL_WAIT(WB120(1), 6)
+    S_STS               R5, 0, R29, CTRL_RD(RB120(4), 4), PRED_P0
+    S_BAR_SYNC          CTRL_WAIT(WB120(16), 6)
 
     S_ISETP_U32_I       CMP_NE, P0, R44, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)

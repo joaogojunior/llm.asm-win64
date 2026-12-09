@@ -68,6 +68,8 @@
 %define AMPERE_COMPUTE_B            0x0000c7c0
 %define ADA_COMPUTE_A               0x0000c9c0
 %define AMPERE_DMA_COPY_B           0x0000c7b5
+%define BLACKWELL_COMPUTE_B         0x0000cec0  ; GB20x (RTX 50xx), SM120, QMD v05_00 only
+%define BLACKWELL_DMA_COPY_B        0x0000cab5  ; GB20x copy engine; method offsets match 0xC7B5
 
 ; --- NVRM Status Codes (subset used for runtime ABI/class fallback) ---
 %define NV_ERR_INVALID_ARGUMENT     0x0000001f
@@ -373,8 +375,10 @@
 %define QMD_DEP0_MASK           0x1f
 %define QMD_SASS_SM86           0x86
 %define QMD_SASS_SM89           0x89
+%define QMD_SASS_SM120          0xa4        ; RM sm_version 0xa04 -> (0xa04 & 0xf00) >> 4 | (0xa04 & 0xf)
 
 ; --- Runtime-detected GPU architecture fields in g_gpu (appended after GPU_FB_SIZE) ---
 %define GPU_COMPUTE_CLASS       192     ; u32: AMPERE_COMPUTE_B (0xC7C0) or ADA_COMPUTE_A (0xC9C0)
 %define GPU_SASS_VERSION        196     ; u32: QMD_SASS_SM86 (0x86) or QMD_SASS_SM89 (0x89)
 %define GPU_CHAN_R595           200     ; u32: 0 = R610 376B channel params, 1 = R595 368B
+%define GPU_COPY_CLASS          204     ; u32: AMPERE_DMA_COPY_B (0xC7B5) or BLACKWELL_DMA_COPY_B (0xCAB5)

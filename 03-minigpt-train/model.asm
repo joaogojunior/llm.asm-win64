@@ -71,7 +71,7 @@ global gpt_sample
 %endmacro
 
 ; ============================================================================
-; int64 gpt_init_layout(void)
+; int64 gpt_init_layout(uint64 expected_n_params) ; zero for a fresh model
 ; Uses g_trn.{VOCAB, DIM, LAYERS, HEADS, HIDDEN, SEQ, BATCH, SAMPLE_ONLY}
 ; Computes parameter offsets, allocates parameter & activation arenas,
 ; precomputes RoPE cos/sin tables. Returns 0 on success, <0 on error.
@@ -84,6 +84,7 @@ gpt_init_layout:
     push    r14
     push    r15
     sub     rsp, 24                     ; 6*8 + 24 + 8 = 80 (16B aligned)
+    mov     [rsp], rdi
 
     lea     rbx, [rel g_trn]
 
@@ -146,7 +147,13 @@ gpt_init_layout:
     mov     [rbx + TRN_POFF_LM_HEAD], rax
     add     rax, rcx                    ; + V*D
     mov     [rbx + TRN_N_PARAMS], rax
+    mov     rcx, [rsp]
+    test    rcx, rcx
+    jz      .alloc_params
+    cmp     rax, rcx
+    jne     .err
 
+.alloc_params:
     ; Allocate parameter arena:
     ;   Train mode: params, grads, opt_m, opt_v (4 * aligned(n_params * 4))
     ;   Sample-only mode: params only (1 * aligned(n_params * 4))

@@ -114,12 +114,24 @@ def get(data, at, fmt):
 
 
 V4_DIM = 64
-Q4_ROW = (V4_DIM >> 1) + (V4_DIM >> 4)          # 32 + 4 = 36
 
 
-def make_asmbin_v4():
-    """Valid v4 Q4_0 file: dim 64, 1 layer, all projections Q4, embedding Q8."""
-    row_q8 = V4_DIM + (V4_DIM >> 4)
+def v4_layer_rows(dim, q4_mask):
+    """Return (offset, row stride) of Q, K, V, O, gate, up, down; and the layer stride."""
+    layer = 16 * dim                                  # 4 norm vectors
+    rows = []
+    for proj in range(7):
+        row = (dim >> bool((q4_mask or 0x7F) & (1 << proj))) + (dim >> 4)
+        layer = align64(layer)
+        rows.append((layer, row))
+        layer += dim * row
+    return rows, align64(layer)
+
+
+def make_asmbin_v4(*, q4_mask=0x7F, q4_embed=False, q4k=False):
+    """Valid tied v4 model with a single layer; scales are zero until populated."""
+    dim = 256 if q4k else V4_DIM
+    row_embed = (dim >> q4_embed) + (dim >> 4)
     tok = bytearray(64)
     pos = 64
     for name, data in (
@@ -132,22 +144,19 @@ def make_asmbin_v4():
         tok += bytes(align64(len(tok)) - len(tok))
         pos = len(tok)
 
-    layer = 4 * (2 * V4_DIM + 2 * V4_DIM)
-    for _ in range(7):
-        layer = align64(layer) + V4_DIM * Q4_ROW
-    layer = align64(layer)
-
+    _, layer = v4_layer_rows(dim, q4_mask)
     off_tok = 128
     off_embed = align64(off_tok + len(tok))
-    off_layers = align64(off_embed + VOCAB * row_q8)
+    off_layers = align64(off_embed + VOCAB * row_embed)
     off_norm = off_layers + layer
-    size = align64(off_norm + V4_DIM * 4)
+    size = align64(off_norm + dim * 4)
     flags = 1 | 2 | 4 | 8                 # tied, QK-norm, fp16, Q4_LAYERS
+    flags |= (16 if q4_embed else 0) | (32 if q4k else 0)
     header = struct.pack(
-        "<4sIIIIIIIIIffIIIIQQQQQQQI4s", b"ASML", 4, V4_DIM, V4_DIM, 1, 1, 1, V4_DIM, VOCAB, 64,
+        "<4sIIIIIIIIIffIIIIQQQQQQQI4s", b"ASML", 4, dim, dim, 1, 1, 1, dim, VOCAB, 64,
         1e-6, 1e6, 151645, 151643, HT_SLOTS - 1, flags,
         off_tok, off_embed, off_layers, layer, off_norm, size,
-        0, 0x7F, bytes(4))
+        0, q4_mask, bytes(4))
     data = bytearray(size)
     data[:128] = header
     data[off_tok:off_tok + len(tok)] = tok

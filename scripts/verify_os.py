@@ -15,6 +15,8 @@ from pathlib import Path
 MODEL_DEFAULT = "models/qwen3-0.6b-q8_0.asmbin"
 PHASE1_BIN = "./build/asm-llm"
 OS_ELF = "./build/asm-llm-os.elf"
+# Printed by the OS after a reply that stopped at max_tokens (msg_cut_hint in kernel.asm)
+OS_CUT_HINT = "[cut at max_tokens - type /more to continue this reply]"
 
 
 def run_phase1(model: str, prompt: str, max_tokens: int, think: bool = False, threads: int = 32):
@@ -64,6 +66,9 @@ def parse_os_output(raw_bytes: bytes):
     else:
         end_idx = len(text)
     gen_text = text[start_idx:end_idx].rstrip("\n")
+    # The /more hint is an OS notice, not generated text: Phase 1 never prints it
+    if gen_text.endswith(OS_CUT_HINT):
+        gen_text = gen_text[:-len(OS_CUT_HINT)].rstrip("\n")
 
     return {
         "raw": text,

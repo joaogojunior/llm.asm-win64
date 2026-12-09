@@ -1,55 +1,58 @@
 # Contributing to llm.asm
 
-Thank you for checking out **llm.asm**! This repository explores how far extreme low-level AI can go without runtime bloat: tens of kilobytes, zero libc, deterministic math, and hard hardware verification.
+Thank you for checking out **llm.asm**. This repository explores how far pure low-level AI can go without runtime bloat: hand-assembled x86-64 NASM and GPU SASS, zero libc, zero libcuda, zero nvcc/ptxas, deterministic math, and hard hardware verification.
 
-To keep `main` focused and maintainable, please review our scope and pull request guidelines before contributing.
+To keep `main` fast, reviewable, and maintainable, we enforce strict pull request rules.
+
+## Strict PR Policy: One PR = One Feature
+
+- **One PR = One focused feature, bug fix, or hardware slice.** Do not bundle unrelated changes (for example, thread-pool changes + SIMD kernels + attention changes, or toolchain + single-GPU + dual-GPU + vision in one PR).
+- **Oversized or bundled PRs will be closed without merge** with a request to split and resubmit cleanly.
+- **No parallel research tracks or experimental variants in `main`.** Ship one clean, verified code path; keep experimental tracks (`track*`, benchmarks of alternative prototypes, etc.) in your own fork.
+- **Reuse shared code — do not fork-copy directories.** Pull shared modules via `BASE` / `shared/` includes rather than duplicating entire `dense/` or driver trees.
+- **Keep history linear on latest `main`.** Rebase onto current `origin/main` (no merge commits inside PR branches) and keep stacked PRs cleanly separated.
+- **Zero regressions on untouched targets.** Hardware-specific additions (SM120, SM70, AMD, Windows/macOS scripts) must not break default builds or change untouched target binaries unintentionally.
 
 ## Project Ethos
 
-Every component in this repository is built around four rules:
+Every component in this repository follows four core rules:
 
-- **Zero runtime bloat:** Core binaries must ship with zero dynamic libraries (`readelf -d` reports no dynamic section) and zero unnecessary runtime dependencies.
-- **Phases `01–03` (Pure Assembly):** Strictly **100% pure x86-64 NASM** (`nasm` + `ld`). Zero C, zero C++, zero Rust, zero libc, zero libm.
-- **Phases `04+` (Kernel, Hypervisor & Bare-Metal AI):** Bare-metal OSes, Ring `-1` hypervisors (NASM + zero-libc C), firmware/boot-sector AI, and verifier-clean in-kernel ML (`0` floats, bounded loops, verifiable safety).
-- **Hard verification:** Every math kernel, binary format change, and performance claim must be backed by reproducible parity and benchmark evidence.
+- **Zero runtime bloat:** Core binaries must ship with zero dynamic libraries (`readelf -d` reports no dynamic section), zero `libc`, zero `libcuda.so`, and zero `nvcc`/`ptxas`.
+- **Core engines (`00-engine`, Phases `01–03`, `shared/`):** Pure x86-64 NASM + hand-assembled GPU SASS. No C, C++, Rust, or external runtime dependencies inside core inference binaries.
+- **Kernel, hypervisor & bare-metal OS phases (`00-engine/baremetal`, `02`, `04–06`):** Minimal, auditable, bounded code with explicit trust boundaries (see [`SECURITY.md`](SECURITY.md)).
+- **Hard verification:** Every math kernel, binary format change, GPU backend, and performance claim must be backed by reproducible parity and hardware/CI evidence.
 
 ## What Belongs Upstream (In Scope)
 
-PRs that directly strengthen the existing phases and core ethos are welcome:
-
-- **Bug fixes & safety:** Bounds checks, argument parsing safety, ELF/Multiboot/NPT edge cases, register/ABI preservation, and crash or leak fixes.
-- **Docs & size accuracy:** Fixing broken commands, clarifying reproduction steps, and keeping binary sizes and benchmark numbers strictly factual.
-- **Pure x86-64 NASM optimizations & ISA fallbacks:** Faster AVX2/FMA/F16C kernels, clean fallback paths (e.g., AVX1) that preserve `FAST_Q8=1|0` and bit-exactness, and compact zero-dependency kernel or model work.
-- **Unified bare-metal boot & hardware fixes:** Real-hardware ACPI/APIC, VGA/serial, and loader fixes - please check open PRs first so we do not duplicate loaders.
-- **CI & automated verification:** Clean scripts and CI workflows covering `make all`, `make check-all`, and existing parity harnesses.
+- **Bug fixes & safety:** Bounds checks, ABI/register/stack-alignment fixes, memory ordering fixes, parser hardening, and crash/leak fixes.
+- **Pure x86-64 NASM & GPU SASS kernels/backends:** Focused, incremental additions (e.g., 1 PR for toolchain ISA support, 1 PR for single-GPU backend, 1 PR for multi-GPU, 1 PR per kernel optimization) preserving bit-exactness or documented tolerances.
+- **Model format & hardware bring-up fixes:** Clean `.asmbin` / GGUF loader improvements, bare-metal UEFI/GSP/USB/NIC fixes, and verified parity checks.
+- **CI, tooling & accurate docs:** Deterministic verification harnesses, static SASS/ELF checks, and strictly factual binary size / benchmark documentation.
 
 ## What Belongs in Your Own Fork / Repo (Out of Scope for `main`)
 
-To keep `llm.asm` tight and true to its scope, we do **not** merge the following into `main`:
-
-- **Ports to other CPU/GPU stacks or languages:** ARM64, RISC-V, C++, Rust, Metal, CUDA, or WebGPU rewrites.
-- **Heavy host-side wrappers:** HTTP/OpenAI API proxies, agent framework glue, GUIs, or desktop installers.
-- **General-purpose multi-model USB OS distributions:** Broad hardware-enablement distros, package managers, or multi-engine live USB images.
-
-> **Cool ports and wrappers are genuinely welcome!** Build them in your own repository and open an issue or PR adding a link to the **Ecosystem** section of [`README.md`](README.md) so the community can discover your project.
+- **Rewrites in other languages or frameworks:** C++, Rust, Metal, CUDA, or WebGPU rewrites.
+- **Heavy host-side wrappers:** External API proxies, agent framework glue, desktop GUIs, or package managers.
+- **Unfocused mega-PRs or multi-track research dumps.**
 
 ## Pull Request Checklist
 
-Before opening a PR, please confirm all of the following:
+Before opening a PR, confirm all of the following:
 
-1. **Small, focused diff:** One cohesive change per PR. Avoid unrelated formatting sweeps or edits to untouched phases.
-2. **Zero new runtime dependencies:** Do not introduce libc, shared libraries, or new runtime tools into core binaries.
-3. **Reproducible numbers only:** Include the exact commands and measured parity/benchmark outputs in your PR description. Never alter benchmark tables or binary size claims in `README.md` without an independently reproducible run.
-4. **Preserve formats & builds:** Keep `.asmbin` v1/v2 compatibility intact (Q4_0 / Q4_K is v4; v3 is reserved for Qwen3.5 hybrid and is rejected) and verify that builds and checks pass cleanly:
+1. **Single cohesive change:** One feature or fix per PR, linearly rebased on `main`.
+2. **Zero new runtime dependencies** in core binaries.
+3. **No copy-pasted directory trees or leftover debug/diagnostic overrides** (including temporary CI edits).
+4. **Reproducible verification:** Include exact commands and observed outputs (parity checks, tests, and hardware details when claiming hardware results).
 
 ```bash
+# 00-engine static ELF, SASS verification, and bare-metal host tests
+make -C 00-engine verify-static verify-sass
+python3 -B -m unittest discover -s 00-engine/tools/sass-toolchain
+make -C 00-engine/baremetal build/test_tiny_c build/native_http_sec
+python3 00-engine/baremetal/tests/test_tiny_c.py 00-engine/baremetal/build/test_tiny_c
+python3 00-engine/baremetal/tests/test_http_security.py 00-engine/baremetal/build/native_http_sec
+
 # Phases 1–3 build, ELF inspection, and assembly math kernel tests
 make all && make check-all
 python3 scripts/test_math.py build/test_math
-
-# Phase 4 verifier selftest (when touching 04-ring1-kernel-surgeon/)
-python3 04-ring1-kernel-surgeon/verifier/kvm_verifier.py --selftest
-
-# Phase 5 KVM verification (when touching 05-ebpf-jev/)
-python3 05-ebpf-jev/testbed/verify_demo.py
 ```

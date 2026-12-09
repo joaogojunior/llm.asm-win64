@@ -32,6 +32,9 @@ extern gpu_alloc
 extern gpu_submit_compute
 extern gpu_wait_u64
 extern gpu_fill_qmd_base
+%ifdef SASS_SM120
+extern gpu_qmd_to_v5
+%endif
 extern gpu_dma_copy
 extern sys_print_hex64
 
@@ -90,6 +93,7 @@ extern k_gemm_q4_k_hmma_64x128, k_gemm_q6_k_hmma_64x128
 %define CTRL_CHAIN_OFF      0x00800
 %define CTRL_EIDS_OFF       0x05000
 %define CTRL_EWTS_OFF       0x05100
+%define CTRL_CHAIN5_OFF     0x10000     ; SM120: v05 shadows of the chain (64 x 512 B)
 
 ; VRAM workspace sizes:
 ;   g_vram_w1:   256 MiB (weights 1, covers 25600x5120 Q6_K = 107.5 MB + headroom)
@@ -134,7 +138,11 @@ arg_bench_only: db "--bench-only", 0
 
 msg_banner:     db "=== Pure NASM + Hand-Assembled SM86 SASS Q4_K / Q6_K Kernel Suite ===", 10, 0
 msg_gpu_init:   db "[..] Initializing GPU ", 0
+%ifdef SASS_SM120
+msg_init_ok:    db " -> OK (NVRM/UVM + Compute 0xCEC0 + Copy 0xCAB5, SM120 SASS code ", 0
+%else
 msg_init_ok:    db " -> OK (NVRM/UVM + Compute 0xC7C0 + Copy 0xC7B5, SASS code ", 0
+%endif
 msg_bytes_nl:   db " bytes)", 10, 0
 msg_init_fail:  db "[FAIL] gpu_init failed step=", 0
 msg_rmstat:     db " rmStatus=", 0
@@ -1040,6 +1048,27 @@ gpu_launch_chain:
     or      eax, QMD_REL0_FLAGS_64B
     mov     [rbp + 25*4], eax
     mov     qword [rbp + 26*4], 1
+
+%ifdef SASS_SM120
+    ; Blackwell (0xCEC0) only takes QMD v05_00: launch v05 shadows of the chain,
+    ; 512 B apart, whose dependent pointers follow the v03 links.
+    push    r8
+    mov     ebx, [rsp + 128]            ; n_chain
+    mov     rbp, r14                    ; v03 QMD i
+    lea     r15, [r13 + CTRL_CHAIN5_OFF]; v05 shadow i
+.v5_lp:
+    mov     rdi, rbp
+    mov     rsi, r15
+    lea     rdx, [r15 + QMD_SIZE]       ; child shadow - child v03 = dst + 512 - (src + 256)
+    sub     rdx, rbp
+    call    gpu_qmd_to_v5
+    add     rbp, QMD_SIZE
+    add     r15, 2*QMD_SIZE
+    dec     ebx
+    jnz     .v5_lp
+    pop     r8
+    lea     r14, [r13 + CTRL_CHAIN5_OFF]
+%endif
 
     ; Build 8-dword pushbuffer (INV_ALL_CACHES + INV_SKED + PCAS_A + PCAS2_B)
     lea     r9, [r13 + CTRL_PB_OFF]

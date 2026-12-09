@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble, disassemble, or audit native SM86/SM89 instructions on the CPU."""
+"""Assemble, disassemble, or audit native SM70/SM86/SM89 instructions on the CPU."""
 import argparse
 from collections import Counter
 from dataclasses import asdict
@@ -62,7 +62,7 @@ def main():
     d = sub.add_parser("dis", help="emit reassemblable text")
     v = sub.add_parser("verify", help="audit raw images or directories of NASM objects")
     for sp in (a,d,v):
-        sp.add_argument("--arch", choices=["SM86", "SM89"], default="SM86", type=str.upper)
+        sp.add_argument("--arch", choices=["SM70", "SM86", "SM89"], default="SM86", type=str.upper)
     for sp in (a,d):
         sp.add_argument("input", type=Path)
         sp.add_argument("-o", "--output", type=Path, required=sp == a)

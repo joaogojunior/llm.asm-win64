@@ -1,7 +1,7 @@
 # .asmbin v3: Qwen3.5-2B layout
 
 Written by `scripts/export_weights.py` when `config.json` describes a Qwen3.5 text decoder (hybrid Gated DeltaNet + gated full attention). Qwen3 models keep producing the original v1 (fp32 scales) and v2 (fp16 scales, default) files, byte for byte. The v1/v2 layout is the 128-byte-header, uniform-layer-stride one described in the docstring of `export_weights.py`.
-Version 3 is reserved for this Qwen3.5 hybrid DeltaNet layout. The writer only supports tied embeddings (`tie_word_embeddings=true`): there is no separate `lm_head` slot, so an untied config is rejected before any output is written.
+Version 3 is reserved for this Qwen3.5 hybrid DeltaNet layout. An untied `lm_head` (`tie_word_embeddings=false`, e.g. Qwen3.8-27B) is written Q8_0 right after the embedding and located by header offset 112, as in v1/v2/v4. DeltaNet value heads may be a multiple of the key heads (Qwen3.8-27B: 48 V, 16 K); value head h reads key head h*Hk/Hv.
 `scripts/verify_export_qwen35.py` re-reads a v3 file through the header and descriptor table and compares every tensor with the Hugging Face weights.
 
 All integers are little endian. Every tensor and section start is 64-byte aligned. Offsets are absolute from the start of the file. The values in the last column are those of Qwen3.5-2B.
@@ -32,7 +32,8 @@ All integers are little endian. Every tensor and section start is 64-byte aligne
 | 88 | u64 | layer_stride | 0 (layers are NOT uniform; use the table) |
 | 96 | u64 | off_final_norm | 2015737984 |
 | 104 | u64 | file_size | 2015746176 |
-| 112..127 | | reserved | 0 |
+| 112 | u64 | off_lm_head | 0 (tied; untied: Q8_0 [vocab][dim], 64-byte aligned) |
+| 120..127 | | reserved | 0 |
 | 128 | u64 | off_layer_table | 256 |
 | 136 | u64 | layer_type_mask | 0x777777 (bit l = 1 -> layer l is type 1/DeltaNet; i.e. full attn at 3,7,11,15,19,23) |
 | 144 | u32 | n_lin_k_heads | 16 |
@@ -41,7 +42,7 @@ All integers are little endian. Every tensor and section start is 64-byte aligne
 | 156 | u32 | lin_v_dim | 128 |
 | 160 | u32 | conv_k | 4 |
 | 164 | u32 | rot_dim | 64 (= int(256 * partial_rotary_factor 0.25); Qwen3: head_dim) |
-| 168 | u32 | flags2 | 3 = ATTN_OUT_GATE(1) \| NORMS_1PW_BAKED(2) |
+| 168 | u32 | flags2 | 3 = ATTN_OUT_GATE(1) \| NORMS_1PW_BAKED(2); EXT_QUANT(4) when a descriptor has Q4_0 slots |
 | 172 | u32 | reserved | 0 |
 | **176** | u32 | **tok_endoftext** | 248044  |
 | 180 | u32 | tok_im_start | 248045 |
@@ -60,7 +61,8 @@ A reader of the format should treat `argmax_limit` as the number of sampleable i
 
 ## Descriptor table (at off_layer_table = 256, 24 x 136 B)
 
-Entry l: `u32 type; u32 reserved(0); u64 slot[16]` (slot value = absolute file offset, 0 = unused). Slot i at entry + 8 + 8*i.
+Entry l: `u32 type; u32 qtypes; u64 slot[16]` (slot value = absolute file offset, 0 = unused). Slot i at entry + 8 + 8*i.
+`qtypes` is 0 (all Q8_0) unless flags2 has EXT_QUANT (see "Q4_0 slots" below).
 Types: **0 = full attention** (same type id as in v1/v2; the gate / partial rope behaviour is selected by header flags2 / rot_dim),
 **1 = Gated DeltaNet**.
 
@@ -94,6 +96,19 @@ Details:
 Per row (K elements): `K` int8 (symmetric, [-127,127], blocks of 32) followed by `K/32` fp16 scales; scale = amax/127 rounded to fp16 (q computed with the rounded scale).
 Row stride: K=2048 -> 2176 B, K=6144 -> 6528 B (both multiples of 64). Matrix bytes = M * stride.
 Blocks whose amax is so small that the fp16 scale underflows quantize to 0 (error <= amax <= ~1e-37; 896 such blocks in layer 0 `in_proj_qkv`, dead channels).
+
+## Q4_0 slots (flags2 EXT_QUANT = 4)
+
+`scripts/export_weights.py --quant q4_0 [--q8-keep qkv,o,gate_up,down]` writes the matrix slots 2..5
+(W_proj, W_out, W_gateup, W_down) as Q4_0 and sets flags2 bit 2 (value 4). The file stays version 3.
+Each descriptor's `qtypes` then holds 2 bits per slot at bit 2*slot: 0 = Q8_0, 1 = Q4_0 (the `matmul_set_wq4` type).
+Only slots 2..5 may be non-zero, and Q4_0 needs dim, hidden_dim and n_heads*head_dim to be multiples of 64.
+A kernel that does not know the bit rejects the file (unknown flags2 bit); without the bit every `qtypes` must be 0.
+The embedding / tied LM head and the fp32 tensors stay as above.
+
+Q4_0 row (same layout as the Qwen3 `.asmbin` v4 Q4_0 rows): `K/2` bytes of 4-bit codes, then `K/32` fp16 scales,
+row stride `K/2 + K/16`. Codes come in 64-weight groups of 32 bytes: byte j of group g holds weight 64g+j in its low
+nibble and weight 64g+32+j in its high nibble; w = (code - 8) * d.
 
 ## Section order in the file
 

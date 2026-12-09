@@ -15,6 +15,42 @@ KERNEL %1
     SPECIAL R1,SR_CTAID_X
     SPECIAL R2,SR_CTAID_Y
     SPECIAL R3,SR_CTAID_Z
+    %if %2 = 23
+        S_ISETP_U32_I CMP_EQ,P0,R0,0,CTRL_YLD(13)
+        S_MOV_I R25,0xc2fe0000,ALU
+        S_STS RZ,0,R25,CTRL_RD(5,2),PRED_P0
+        S_MOV_I R25,0xc2d00000,CTRL_WAIT(32,6)
+        S_STS RZ,4,R25,CTRL_RD(5,2),PRED_P0
+        S_MOV_I R25,0xc2a60000,CTRL_WAIT(32,6)
+        S_STS RZ,8,R25,CTRL_RD(5,2),PRED_P0
+        S_MOV_I R25,0xc2820000,CTRL_WAIT(32,6)
+        S_STS RZ,12,R25,CTRL_RD(5,2),PRED_P0
+        S_MOV_I R25,0xc2440000,CTRL_WAIT(32,6)
+        S_STS RZ,16,R25,CTRL_RD(5,2),PRED_P0
+        S_MOV_I R25,0xc20c0000,CTRL_WAIT(32,6)
+        S_STS RZ,20,R25,CTRL_RD(5,2),PRED_P0
+        S_MOV_I R25,0xc1b00000,CTRL_WAIT(32,6)
+        S_STS RZ,24,R25,CTRL_RD(5,2),PRED_P0
+        S_MOV_I R25,0xc1200000,CTRL_WAIT(32,6)
+        S_STS RZ,28,R25,CTRL_RD(5,2),PRED_P0
+        S_MOV_I R25,0x3f800000,CTRL_WAIT(32,6)
+        S_STS RZ,32,R25,CTRL_RD(5,2),PRED_P0
+        S_MOV_I R25,0x41500000,CTRL_WAIT(32,6)
+        S_STS RZ,36,R25,CTRL_RD(5,2),PRED_P0
+        S_MOV_I R25,0x41c80000,CTRL_WAIT(32,6)
+        S_STS RZ,40,R25,CTRL_RD(5,2),PRED_P0
+        S_MOV_I R25,0x42180000,CTRL_WAIT(32,6)
+        S_STS RZ,44,R25,CTRL_RD(5,2),PRED_P0
+        S_MOV_I R25,0x42540000,CTRL_WAIT(32,6)
+        S_STS RZ,48,R25,CTRL_RD(5,2),PRED_P0
+        S_MOV_I R25,0x428a0000,CTRL_WAIT(32,6)
+        S_STS RZ,52,R25,CTRL_RD(5,2),PRED_P0
+        S_MOV_I R25,0x42b20000,CTRL_WAIT(32,6)
+        S_STS RZ,56,R25,CTRL_RD(5,2),PRED_P0
+        S_MOV_I R25,0x42e20000,CTRL_WAIT(32,6)
+        S_STS RZ,60,R25,CTRL_RD(5,2),PRED_P0
+        S_BAR_SYNC CTRL_WAIT(32,6)
+    %endif
     %if %4 = 2
         S_MOV_I R3,0,ALU
         S_MOV_I R56,0,ALU
@@ -84,11 +120,16 @@ KERNEL %1
         S_FMUL_R R25,R25,R24,ALU
         %define GROUPS 1
         %define PACK_SIZE 34
-    %elif %2 = 0 || %2 = 1
+    %elif %2 = 0 || %2 = 1 || %2 = 30
         %if %2 = 0
             ADDR R22,R4,R0,4
             LOAD R25,R22,0
             %define PACK_SIZE 128
+        %elif %2 = 30
+            ADDR R22,R4,R0,2
+            LOAD R25,R22,0,S_LDG_E_U16
+            S_SHL_I R25,R25,16,ALU
+            %define PACK_SIZE 64
         %else
             ADDR R22,R4,R0,2
             LOAD R25,R22,0,S_LDG_E_U16
@@ -96,6 +137,16 @@ KERNEL %1
             %define PACK_SIZE 64
         %endif
         %define GROUPS 1
+    %elif %2 = 23
+        %define GROUPS 8
+        %define PACK_SIZE 136
+        LOAD R24,R4,0,S_LDG_E_U16
+        HALF R24,R24
+        LOAD R26,R4,2,S_LDG_E_U16
+        LOAD R35,R4,4
+        S_LOP3_I R30,R0,15,LOP3_AND,ALU
+        S_ISETP_U32_I CMP_GE,P1,R0,16,CTRL_YLD(13)
+        ADDR R22,R4,R30,1
     %else
         %define GROUPS 8
         ADDR R22,R4,R0,1
@@ -158,6 +209,28 @@ KERNEL %1
             S_FMUL_R R28,R28,R26,ALU
             S_FMUL_R R25,R25,R27,ALU
             S_FSUB_R R25,R25,R28,ALU
+        %elif %2 = 23
+            %if grp = 0
+                S_LOP3_I R27,R35,15,LOP3_AND,ALU
+                S_LOP3_I R28,R26,3,LOP3_AND,ALU
+            %else
+                S_SHF_R_U32_I R27,R35,grp*4,ALU
+                S_SHF_R_U32_I R28,R26,grp*2,ALU
+                S_LOP3_I R27,R27,15,LOP3_AND,ALU
+                S_LOP3_I R28,R28,3,LOP3_AND,ALU
+            %endif
+            S_SHL_I R28,R28,4,ALU
+            S_LOP3_R R27,R27,R28,LOP3_OR,ALU
+            S_IADD3_I R27,R27,-32,RZ,ALU
+            TOFLOAT R27,R27
+            S_FMUL_R R28,R27,R24,ALU
+            LOAD R25,R22,8+16*grp,S_LDG_E_U8
+            S_SHF_R_U32_I R25,R25,4,ALU,PRED_P1
+            S_LOP3_I R25,R25,15,LOP3_AND,ALU
+            S_SHL_I R25,R25,2,ALU
+            S_LDS R25,R25,0,WRITE0
+            S_NOP READY
+            S_FMUL_R R25,R25,R28,ALU
         %elif %2 = 14
             LOAD R25,R22,(grp/4)*64+(grp&1)*32,S_LDG_E_S8
             %if grp & 2
@@ -230,6 +303,8 @@ KERNEL %1
     MATVEC %1 %+ _q4k,12,%2,%3
     MATVEC %1 %+ _q5k,13,%2,%3
     MATVEC %1 %+ _q6k,14,%2,%3
+    MATVEC %1 %+ _iq4xs,23,%2,%3
+    MATVEC %1 %+ _bf16,30,%2,%3
 %endmacro
 TYPES k_gemv,0
 TYPES k_embed,1
@@ -837,6 +912,7 @@ global k_quant_q8_1_vec,k_matvec_q6_k_q8_1
 %include "decode_quant.inc"
 %include "kernels_dp4a.asm"
 %undef S_Q4K_PAD_256
+%include "kernels_qwen4.asm"
 %ifdef PROFILE_QMD
 KERNEL k_profile_marker
     FINISH

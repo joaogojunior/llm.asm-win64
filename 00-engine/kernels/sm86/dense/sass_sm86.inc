@@ -201,7 +201,23 @@
 ; SASS_CTRL(stall, yield, wr_bar, rd_bar, wait_mask)
 ;   stall: 0..15, yield: 1=no-yield / 0=yield, wr_bar: 0..5 (7=none),
 ;   rd_bar: 0..5 (7=none), wait_mask: 6-bit mask (bit b waits barrier b)
-%define SASS_CTRL(st, yld, wr, rd, wt) ((((st) & 15) << 41) | (((yld) & 1) << 45) | (((wr) & 7) << 46) | (((rd) & 7) << 49) | (((wt) & 63) << 52))
+%ifdef SASS_SM120
+; SM120 registers a scoreboard one cycle later than SM86: an instruction that sets a
+; write/read barrier must stall >= 2 before the next instruction may wait on it.
+%define SASS_STALL(st, wr, rd) ((st) + ((((st) & 15) < 2) && ((((wr) & 7) != 7) || (((rd) & 7) != 7))) * (2 - ((st) & 15)))
+%else
+%define SASS_STALL(st, wr, rd) (st)
+%endif
+; SM120 dependent-issue latency is 5 cycles when the producer or the consumer runs on the
+; ALU pipe (IADD3, LOP3, SHF, FMNMX, F2FP, ...) and for an IMAD.WIDE feeding an address;
+; FMA -> FMA stays 4 (ptxas 13.1 sm_120 schedules). Sites the SM86 schedule packs tighter
+; than that pad the producer's stall by n on SM120 only, so SM86 bytes are unchanged.
+%ifdef SASS_SM120
+%define PAD120(st, n) ((st) + (n))
+%else
+%define PAD120(st, n) (st)
+%endif
+%define SASS_CTRL(st, yld, wr, rd, wt) (((SASS_STALL(st, wr, rd) & 15) << 41) | (((yld) & 1) << 45) | (((wr) & 7) << 46) | (((rd) & 7) << 49) | (((wt) & 63) << 52))
 
 %define CTRL_ALU(st)                SASS_CTRL(st, 1, 7, 7, 0)
 %define CTRL_YLD(st)                SASS_CTRL(st, 0, 7, 7, 0)
@@ -213,8 +229,31 @@
 %define CTRL_RD_WAIT(bar, wt, st)   SASS_CTRL(st, 1, 7, bar, wt)
 %define CTRL_WR_RD_WAIT(w, r, wt, st) SASS_CTRL(st, 1, w, r, wt)
 
+; SM120 decoupled instructions (STS/STG data, LDG/LDS/LDSM address, SHFL source) read
+; their registers when their pipe serves them, not at issue. An instruction that may
+; overwrite such a register sets a read barrier with RB120 and the overwriting
+; instruction waits on it with WB120. Both are no-ops on SM86 (7 = no barrier, 0 = no wait).
+%ifdef SASS_SM120
+%define RB120(bar)  (bar)
+%define WB120(mask) (mask)
+%else
+%define RB120(bar)  7
+%define WB120(mask) 0
+%endif
+
 ; Constant bank 0 offset encoding: byte_off (4-byte aligned) -> lo[53:40]
 %define CBUF0_ENC(off) ((((off) >> 2) & 0x3fff) << 40)
+
+; Blackwell SM120 (-DSASS_SM120): the macros below keep their SM86 operands and
+; differ only in encoding. Uniform register index widened 6 -> 8 bits (URZ 63 -> 255),
+; BRA offset is in 4-byte units split over lo[23:16] and [81:34], ALU ops lost the
+; c[] operand form (S_MOV_C0 becomes LDC + scoreboard wait), IMNMX became VIMNMX.
+; See 00-engine/PORTING_SM120.md.
+%ifdef SASS_SM120
+%define S_URZ 0xff
+%else
+%define S_URZ 0x3f
+%endif
 
 ; ============================================================================
 ; 1. Control Flow, Barriers & System Registers
@@ -226,6 +265,51 @@
     dq (%1)
 %endmacro
 
+; S_CCTL_IVALL [ctrl] - invalidate every L1 data cache line (CCTL.IVALL, as
+; ptxas emits after ld.acquire.gpu; encoding taken from sm_120 ptxas output)
+%macro S_CCTL_IVALL 0-1 CTRL_ALU(2)
+    dq 0x00000000ff00798f
+    dq (0x0000000002000000 | (%1))
+%endmacro
+
+; SM120 only, encodings taken from sm_120 ptxas 13.1 output.
+; fence.acq_rel.gpu without its trailing CCTL.IVALL: MEMBAR.ALL.GPU, ERRBAR, CGAERRBAR.
+%macro S_MEMBAR_ALL_GPU 0-1 CTRL_ALU(6)
+    dq 0x0000000000007992
+    dq (0x000000000000a000 | (%1))
+%endmacro
+
+%macro S_ERRBAR 0-1 CTRL_YLD(0)
+    dq 0x00000000000079ab
+    dq (%1)
+%endmacro
+
+%macro S_CGAERRBAR 0-1 CTRL_ALU(6)
+    dq 0x00000000000075ab
+    dq (%1)
+%endmacro
+
+; S_ATOMG_E_INC_STRONG_GPU Rd, Ra64, Rb, ctrl [, pred]  (atom.global.inc.u32:
+; Rd = [Ra]; [Ra] = (Rd >= Rb) ? 0 : Rd + 1, at L2; variable latency -> set wr_bar)
+%macro S_ATOMG_E_INC_STRONG_GPU 4-5 PRED_PT
+    dq (0x80000000000009a8 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (((%3) & 255) << 32))
+    dq (0x00000000099ef100 | S_URZ | (%4))
+%endmacro
+
+; S_LDG_E_STRONG_GPU Rd, Ra64, imm24, ctrl [, pred]  (ld.relaxed.gpu: served by L2, not L1)
+%macro S_LDG_E_STRONG_GPU 4-5 PRED_PT
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (S_URZ << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c1ef900 | (%4))
+%endmacro
+%macro S_LDG_E_64_STRONG_GPU 4-5 PRED_PT
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (S_URZ << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c1efb00 | (%4))
+%endmacro
+%macro S_LDG_E_128_STRONG_GPU 4-5 PRED_PT
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (S_URZ << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c1efd00 | (%4))
+%endmacro
+
 ; S_EXIT [pred, ctrl]
 %macro S_EXIT 0-2 PRED_PT, CTRL_ALU(5)
     dq (0x094d | (((%1) & 15) << 12))
@@ -234,7 +318,11 @@
 
 ; S_END_KERNEL - Self-branch sentinel + 128B NOP pad for instruction prefetcher
 %macro S_END_KERNEL 0
+%ifdef SASS_SM120
+    dq 0xfffffffc00fc7947
+%else
     dq 0xfffffff000007947
+%endif
     dq 0x000fc0000383ffff
     %rep 8
         S_NOP CTRL_YLD(0)
@@ -245,14 +333,28 @@
 ; Relative 50-bit signed byte offset from next instruction (instr_start + 16).
 ; Note: in the 2nd dq, $ is instr_start + 8, so next_pc is ($ + 8).
 %macro S_BRA 1-3 PRED_PT, CTRL_ALU(5)
+%ifdef SASS_SM120
+    dq (0x0947 | (((%2) & 15) << 12) | (((((%1) - ($ + 16)) >> 2) & 0xff) << 16) | (((((%1) - ($ + 16)) >> 10) & 0x3fffffff) << 34))
+    dq (0x0000000003800000 | ((((%1) - ($ + 8)) >> 40) & 0x3ffff) | (%3))
+%else
     dq (0x0947 | (((%2) & 15) << 12) | ((((%1) - ($ + 16)) & 0xffffffff) << 32))
     dq (0x0000000003800000 | ((((%1) - ($ + 8)) >> 32) & 0x3ffff) | (%3))
+%endif
 %endmacro
 
 ; S_BAR_SYNC [ctrl] - CTA-wide thread barrier (BAR.SYNC 0x0)
+; ptxas emits bar.sync as BAR.SYNC.DEFER_BLOCKING (high-word bit 16) for sm_86 and
+; sm_120. SM86 runs the plain form correctly. On SM120 the plain form gave wrong
+; Qwen3-4B-Q4_K_M batched-prefill tokens in ~20% of runs (~5% with the bit), so
+; SM120 sets it.
+%ifdef SASS_SM120
+%define BAR_SYNC_DEFER (1 << 16)
+%else
+%define BAR_SYNC_DEFER 0
+%endif
 %macro S_BAR_SYNC 0-1 CTRL_ALU(6)
     dq 0x0000000000007b1d
-    dq (%1)
+    dq (%1) | BAR_SYNC_DEFER
 %endmacro
 
 ; S_S2R Rd, SR_*, ctrl [, pred]  (variable latency -> set write barrier!)
@@ -266,9 +368,18 @@
 ; ============================================================================
 
 ; S_MOV_C0 Rd, c0_byte_off, ctrl [, pred]
+; SM120: LDC Rd, c[0x0][off] on scoreboard 5 (keeps ctrl's wait mask), then a NOP
+; that waits on it with ctrl's stall/yield, so callers keep fixed-latency semantics.
 %macro S_MOV_C0 3-4 PRED_PT
+%ifdef SASS_SM120
+    dq (0x0b82 | (((%4) & 15) << 12) | (((%1) & 255) << 16) | (255 << 24) | CBUF0_ENC(%2))
+    dq (0x0000000000000800 | ((%3) & (63 << 52)) | SASS_CTRL(2, 1, 5, 7, 0))
+    dq 0x7918
+    dq (((%3) & (31 << 41)) | SASS_CTRL(0, 0, 7, 7, 0x20))
+%else
     dq (0x0624 | (((%4) & 15) << 12) | (((%1) & 255) << 16) | (255 << 24) | CBUF0_ENC(%2))
     dq (0x00000000078e00ff | (%3))
+%endif
 %endmacro
 
 ; S_MOV_I Rd, imm32, ctrl [, pred]
@@ -413,21 +524,35 @@
 ; Verified against ptxas V12.8.93: I2IP.S8.S32.SAT R8, R32, R11, RZ => lo=0x0000000b20087239, hi=...000010ff
 %macro S_I2IP_S8_S32_SAT 5-6 PRED_PT
     dq (0x0239 | (((%6) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (((%3) & 255) << 32))
+%ifdef SASS_SM120
+    dq (0x0000000000001400 | ((%4) & 255) | (%5))     ; .SAT moved to hi[10]
+%else
     dq (0x0000000000001000 | ((%4) & 255) | (%5))
+%endif
 %endmacro
 
 ; S_IMIN_S32_I Rd, Ra, imm32, ctrl [, pred]  (IMNMX Rd, Ra, imm32, PT  => signed min)
 ; Verified: IMNMX R2, R2, 0x7f, PT => lo=0x0000007f02027817, hi=0x004fc80003800200
 %macro S_IMIN_S32_I 4-5 PRED_PT
+%ifdef SASS_SM120
+    dq (0x0848 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (((%3) & 0xffffffff) << 32))
+    dq (0x0000000003fe0100 | (%4))                  ; VIMNMX.S32
+%else
     dq (0x0817 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (((%3) & 0xffffffff) << 32))
     dq (0x0000000003800200 | (%4))
+%endif
 %endmacro
 
 ; S_IMAX_S32_I Rd, Ra, imm32, ctrl [, pred]  (IMNMX Rd, Ra, imm32, !PT => signed max)
 ; Verified: IMNMX R13, R2, -0x7f, !PT => lo=0xffffff81020d7817, hi=0x000fe40007800200
 %macro S_IMAX_S32_I 4-5 PRED_PT
+%ifdef SASS_SM120
+    dq (0x0848 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (((%3) & 0xffffffff) << 32))
+    dq (0x0000000007fe0100 | (%4))                  ; VIMNMX.S32
+%else
     dq (0x0817 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (((%3) & 0xffffffff) << 32))
     dq (0x0000000007800200 | (%4))
+%endif
 %endmacro
 
 ; S_ISETP_U32_R cmp, Pd, Ra, Rb, ctrl [, pred]
@@ -593,57 +718,57 @@
 
 ; LDG.E size codes in hi[11:9]:
 ;   S8=0x1300, U16=0x1500, 32=0x1900, 64=0x1b00, 128=0x1d00
-;   lo[37:32] = 0x3f (URZ = zero uniform descriptor register!)
+;   lo[37:32] = 0x3f (URZ = zero uniform descriptor register!); SM120: lo[39:32] = 0xff
 ;   (Never leave lo[37:32]=0x00/0x04 unless UR0/UR4 was initialized via ULDC.64!)
 %macro S_LDG_E_S8 4-5 PRED_PT
-    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (0x3f << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (S_URZ << 32) | (((%3) & 0xffffff) << 40))
     dq (0x000000000c1e1300 | (%4))
 %endmacro
 
 %macro S_LDG_E_U16 4-5 PRED_PT
-    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (0x3f << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (S_URZ << 32) | (((%3) & 0xffffff) << 40))
     dq (0x000000000c1e1500 | (%4))
 %endmacro
 
 %macro S_LDG_E 4-5 PRED_PT
-    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (0x3f << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (S_URZ << 32) | (((%3) & 0xffffff) << 40))
     dq (0x000000000c1e1900 | (%4))
 %endmacro
 
 %macro S_LDG_E_64 4-5 PRED_PT
-    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (0x3f << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (S_URZ << 32) | (((%3) & 0xffffff) << 40))
     dq (0x000000000c1e1b00 | (%4))
 %endmacro
 
 %macro S_LDG_E_128 4-5 PRED_PT
-    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (0x3f << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (S_URZ << 32) | (((%3) & 0xffffff) << 40))
     dq (0x000000000c1e1d00 | (%4))
 %endmacro
 
 ; STG.E [Ra64 + imm24], Rb, ctrl [, pred]  (hi[5:0] = 0x3f = URZ!)
 %macro S_STG_E_U8 4-5 PRED_PT
     dq (0x0986 | (((%5) & 15) << 12) | (((%1) & 255) << 24) | (((%3) & 255) << 32) | (((%2) & 0xffffff) << 40))
-    dq (0x000000000c10113f | (%4))
+    dq (0x000000000c101100 | S_URZ | (%4))
 %endmacro
 
 %macro S_STG_E_U16 4-5 PRED_PT
     dq (0x0986 | (((%5) & 15) << 12) | (((%1) & 255) << 24) | (((%3) & 255) << 32) | (((%2) & 0xffffff) << 40))
-    dq (0x000000000c10153f | (%4))
+    dq (0x000000000c101500 | S_URZ | (%4))
 %endmacro
 
 %macro S_STG_E 4-5 PRED_PT
     dq (0x0986 | (((%5) & 15) << 12) | (((%1) & 255) << 24) | (((%3) & 255) << 32) | (((%2) & 0xffffff) << 40))
-    dq (0x000000000c10193f | (%4))
+    dq (0x000000000c101900 | S_URZ | (%4))
 %endmacro
 
 %macro S_STG_E_64 4-5 PRED_PT
     dq (0x0986 | (((%5) & 15) << 12) | (((%1) & 255) << 24) | (((%3) & 255) << 32) | (((%2) & 0xffffff) << 40))
-    dq (0x000000000c101b3f | (%4))
+    dq (0x000000000c101b00 | S_URZ | (%4))
 %endmacro
 
 %macro S_STG_E_128 4-5 PRED_PT
     dq (0x0986 | (((%5) & 15) << 12) | (((%1) & 255) << 24) | (((%3) & 255) << 32) | (((%2) & 0xffffff) << 40))
-    dq (0x000000000c101d3f | (%4))
+    dq (0x000000000c101d00 | S_URZ | (%4))
 %endmacro
 
 ; Shared memory 16/32/128-bit load/store & Ampere LDSM Tensor Core matrix loads:

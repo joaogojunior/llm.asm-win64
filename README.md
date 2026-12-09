@@ -21,51 +21,208 @@
 
 # llm.asm
 
-**AI where it doesn't belong: bare metal, Ring `-1` hypervisors, and Linux kernel eBPF.**  
-*Zero libc. Zero runtime dependencies. Tens of kilobytes.*
+### Beyond Linux. Beyond CUDA. Beyond the Operating System.
 
-[Projects](#projects) · [Benchmarks](#benchmarks) · [Proof](#proof) · [Quick Start](#quick-start) · [Ecosystem](#ecosystem) · [Contributing](#contributing) · [MIT License](LICENSE)
+**A self-evolving Ring-0 AI operating system and GPU inference engine written in pure x86-64 NASM and hand-assembled NVIDIA Ampere SASS.**  
+Boots straight onto an RTX 3090 from UEFI with **zero Linux, zero CUDA, zero NVIDIA driver, and zero `libc`** — running **`Qwen4-35B-A3B`** (`64K` context in `22 GB` VRAM) while writing, compiling, and hot-reloading live Ring-0 C apps in a split-pane framebuffer as you interact with them.
+
+[![Architecture](https://img.shields.io/badge/arch-x86--64%20NASM%20%2B%20SM86%20SASS-38bdf8?style=flat-square)](00-engine/)
+[![Boot](https://img.shields.io/badge/boot-UEFI%20Ring--0%20%7C%20Zero%20Linux-4ade80?style=flat-square)](00-engine/baremetal/)
+[![Dependencies](https://img.shields.io/badge/runtime%20deps-0%20libc%20%C2%B7%200%20CUDA%20%C2%B7%200%20Linux-22d3ee?style=flat-square)](CONTRIBUTING.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square)](LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/alesha-pro/llm.asm?style=flat-square&color=a78bfa)](https://github.com/alesha-pro/llm.asm/stargazers)
+
+[Flagship OS](#beyond-the-os-self-evolving-bare-metal-ai) · [Performance](#verified-bare-metal-performance) · [Architecture](#boot-to-gpu-to-app-architecture) · [Quick Start](#quick-start) · [What Else Is in This Repo](#what-else-is-in-this-repo) · [Ecosystem](#ecosystem) · [Contributing](#contributing)
+
+<!-- Drop upcoming bare-metal Qwen4-35B-A3B live coding & hot-reload demo video/GIF here -->
+<img src="assets/llm-asm-qwen4-cyberpunk.png" alt="llm.asm running Qwen4-35B-A3B bare-metal on RTX 3090 with live cyberpunk theme and nvtop GPU HUD" width="900" />
+
+<sub><i>Live <code>1280x800</code> UEFI GOP framebuffer of <code>llm.asm</code> running <code>Qwen4-35B-A3B</code> at <b>149.0 tok/s</b> (<code>PEAK 150.6</code>) with live <code>set_theme(preset=cyberpunk)</code> + <code>nvtop</code> GPU HUD, <code>22398 / 24576 MiB</code> VRAM, <code>x86-64 Ring0 (ZERO OS)</code>, and <code>192.168.1.204:8080 [e1000]</code>.</i></sub>
 
 </div>
 
 ---
 
-## Projects
+## Beyond the OS: Self-Evolving Bare-Metal AI
 
-| Phase | Target | Size | Stack | Headline Result |
-|---|---|---:|---|---|
-| [`00`](00-engine/) | [`00-engine/`](00-engine/) · **Zero-Linux Bare-Metal GPU Engine & UEFI OS** (`Qwen3.6-35B-A3B` / `Qwen3.5-35B-A3B`) | **528 KB** (`BOOTX64.EFI`) | Pure x86-64 NASM + SM86 SASS | `204–234 tok/s` bare-metal RTX 3090 (64K ctx), **`+44..46%` vs `llama.cpp` CUDA**, live `nvtop` HUD + Ring-0 `e1000` OpenAI API & Web Chat |
-| [`01`](01-qwen3-inference/) | [`01-qwen3-inference/`](01-qwen3-inference/) · `Qwen3-0.6B` static ELF | **33.2 KB** (`33,248 B`) | Pure x86-64 NASM | `126.8 tok/s` (40T), `+18%..+36%` vs `llama.cpp` CPU, `64/64` PyTorch parity |
-| [`02`](02-baremetal-os/) | [`02-baremetal-os/`](02-baremetal-os/) · Bootable Bare-Metal OS | **39.2 KB** (`39,188 B`) | Pure x86-64 NASM | `74–94 ms` boot, `134.9 tok/s` KVM (16 vCPU), Proxmox `0 GB` disk (`55.4 tok/s`) |
-| [`03`](03-minigpt-train/) | [`03-minigpt-train/`](03-minigpt-train/) · Mini-GPT Trainer + TUI | **33.9 KB** (`33,872 B`) | Pure x86-64 NASM | `27,662 tok/s`, `1.0000000000` grad cosine vs PyTorch, `80x24` Braille UI |
-| [`04`](04-ring1-kernel-surgeon/) | [`04-ring1-kernel-surgeon/`](04-ring1-kernel-surgeon/) · Ring `-1` SVM Hypervisor | **75.4 KB** (`75,424 B`) | NASM + zero-libc C | MiniCPM5-2B live kernel crash patcher, `97.54%` pass@1 (`119/122`), `0%` dangerous |
-| [`05`](05-ebpf-jev/) | [`05-ebpf-jev/`](05-ebpf-jev/) · Linux `6.12` eBPF LSM | **21.3 KB** (`21,280 B`) | eBPF C + INT8 RNN | `5.65 µs` median hook, `0` floats, `500/500` `0-LSB` parity, atomic hot-swap |
-| [`06`](06-zero-app-os/) | [`06-zero-app-os/`](06-zero-app-os/) · Zero-App Ephemeral OS | **113 KB** (`115,160 B`) | Pure x86-64 NASM | `0` apps, `0` C, `0 GB` disk, MiniCPM5-2B writes x86-64 games live + Ring-0 `#PF` PATCH in ~0.3s |
+Modern AI stacks pull in gigabytes of Linux, Python, PyTorch, CUDA runtime, and kernel drivers before generating a single token. **`llm.asm`** replaces the entire stack with bare metal: a UEFI Ring-0 executable in x86-64 assembly that brings up the GPU from cold silicon, runs a **35B Mixture-of-Experts model** locally, and lets the model modify the live OS and build native apps while you use it.
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### Zero Stack, Cold Silicon to Tokens
+- **No Linux, No CUDA, No `nvidia.ko`, No `libc`:** Pure UEFI x86-64 Ring-0 bootloader ([`loader.asm`](00-engine/baremetal/loader.asm)) initializes private page tables, PCIe BAR0, VBIOS `FWSEC-FRTS`, SEC2, R610 GSP-RM firmware, Ampere `GMMU v2`, and `0xC7C0` Compute / `0xC7B5` DMA channels.
+- **Hand-Assembled `SM86` SASS:** `26,641` custom 128-bit Ampere SASS instruction slots with **`0` scheduler violations** across DP4A quantized GEMV, HMMA/IMMA Tensor Core prefill, Gated DeltaNet recurrence, split-K attention, and MoE kernels ([`qwen35-moe/`](00-engine/kernels/sm86/qwen35-moe/)).
+- **`64K` Context in `22 GB` VRAM:** Streams **`Qwen4-35B-A3B`** (`UD-IQ4_XS` + `11 GiB` PLE N-gram table via `EFI_BLOCK_IO_PROTOCOL`, MTP `blk.40`, 4-stream Hyper-Connections) with a **`65,536`-token FP16 KV cache** inside **`22,398 / 24,576 MiB`** on a single `RTX 3090`.
+
+</td>
+<td width="50%" valign="top">
+
+### Self-Evolving Ring-0 OS & Agent Harness
+- **Built-In Tiny C Compiler & RAM-FS:** Compiles a Standard-C subset (`<os.h>` canvas API) in `<1 ms` directly in Ring-0 RAM into bounds-checked 8-byte bytecode inside a `32 KiB` code / `32 KiB` data sandbox (`500,000`-step guard, [`tiny_c.inc`](00-engine/baremetal/os/tiny_c.inc)).
+- **Atomic In-Place Hot-Reload:** The model calls `app_write`, `app_read`, `app_list`, and `app_run` across 16 RAM-FS slots ([`app_fs.inc`](00-engine/baremetal/os/app_fs.inc)). Compile errors never crash or overwrite a running app, while valid builds hot-reload live into the right pane.
+- **Non-Blocking Split-Pane UI (~22 Hz Live Loop):** Left pane holds persistent chat; right pane hosts the `nvtop` GPU HUD (`F1`), RAM-FS App Launcher (`F2`), or running C/Web apps (`F3`, `464x664`). [`wm_bg_pump`](00-engine/baremetal/os/wm_split.inc) ticks active apps at **~22 Hz** and dispatches keys **while Qwen4 generates tokens**.
+- **Live Themes, Reasoning & Ring-0 `:8080` API:** `set_theme` repaints `1280x800` in `<2 ms`; `/effort off|low|high|xhigh` switches visible `[THINK]` reasoning **without wiping KV cache**; the pure-NASM TCP/IPv4 stack serves an OpenAI HTTP/SSE API + editable Web UI on `:8080`.
+
+</td>
+</tr>
+</table>
+
+<table>
+<tr>
+<td align="center" width="50%">
+<img src="assets/llm-asm-qwen4-cube3d.png" alt="Live 3D wireframe and golden inner cube hot-reloaded in Ring-0 by Qwen4-35B-A3B" width="440" />
+<br />
+<sub>Live 3D wireframe + golden inner cube hot-reloaded in Ring-0 at <b>138.8 tok/s</b> (<code>9.4K</code> ctx)</sub>
+</td>
+<td align="center" width="50%">
+<img src="assets/llm-asm-qwen4-arkanoid.png" alt="Live 3-ball neon Arkanoid with dual lasers compiled by Tiny C in Ring-0" width="440" />
+<br />
+<sub>Live 3-ball neon Arkanoid with dual lasers compiled by Tiny C at <b>143.2 tok/s</b> (<code>6.5K</code> ctx)</sub>
+</td>
+</tr>
+</table>
 
 ---
 
-## Benchmarks
+## Verified Bare-Metal Performance
 
-**`Qwen3-0.6B Q8_0` CPU Decode** - AMD EPYC 7642 (47C online, CPU-only `-ngl 0`, `.asmbin` v2 `613.66 MiB` vs GGUF `604.15 MiB`, `pp34 / tg64`, 3-run avg):
+All numbers below were measured on a single **NVIDIA RTX 3090 (24 GB GDDR6X)** with zero Linux kernel, zero `nvidia.ko`, and zero CUDA runtime underneath (plus Linux static ELF comparison runs where noted):
 
-| Threads | `llm.asm` (`FAST_Q8=0`) | `llama.cpp` (`Q8_0`) | **`llm.asm` (`FAST_Q8=1`, 21.2 KB)** | **vs `llama.cpp`** | **Bare-Metal OS KVM** |
+### Flagship: `Qwen4-35B-A3B` (`UD-IQ4_XS` + 11 GiB PLE, MTP `blk.40`, `64K` FP16 KV)
+
+| Metric | Measured Result | Notes |
+|---|---:|---|
+| **VRAM Footprint (`64K` FP16 KV)** | **`22,398 / 24,576 MiB`** | `22 GB` total on 1x RTX 3090 (`65,536` context window + weights + buffers) |
+| **Short-Context Decode** | **`145–150 tok/s`** | Peak **`153.5 tok/s`** bare-metal decode (MTP `K=1`) |
+| **Long-Context Decode (`12.2K` ctx)** | **`134.8 tok/s`** | `121.7 tok/s` at `11.3K` ctx (up from `79.8 tok/s` at `10.1K` after batched split-K + batch-2 GEMV/HMMA) |
+| **Prompt Prefill (`pp512`)** | **`3,093 tok/s`** | HMMA Tensor Core prefill (`Q5_K`, `Q6_K`, `BF16`, grouped `IQ4_XS`/`Q5_K` MoE) |
+| **Custom SM86 SASS Audit** | **`26,641` slots · `0` violations** | Hand-assembled 128-bit Ampere machine code, verified by [`sass-toolchain`](00-engine/tools/sass-toolchain/) |
+
+### Additional Verified `00-engine` GPU Workloads (RTX 3090)
+
+| Mode | Model | Quant | Context | Prefill | Decode | vs `llama.cpp` CUDA |
+|---|---|---|---:|---:|---:|---:|
+| **Bare-Metal UEFI** | `Qwen3.5-35B-A3B` | `Q4_K_M` (`20.5 GiB`) | **65,536** (FP16 KV) | — | **194–226 tok/s** | Zero Linux / zero `nvidia.ko` |
+| **Bare-Metal UEFI** | `Qwen3-0.6B` | `Q8_0` | 4,096 | — | **711.3 tok/s** | Zero Linux / zero `nvidia.ko` |
+| **Linux Static ELF** | `Qwen3.5-35B-A3B` | `Q4_K_M` | **65,536** (FP16 KV) | **5,609.5 tok/s** (`pp512`) | **224.55 tok/s** (`tg64`) | **`+46.3%`** decode / **`+9.8%`** prefill |
+| **Linux Static ELF** | `Qwen3.5-0.8B` | `Q8_0` | 8,192+ | **28,935.6 tok/s** (`pp512`) | **696.83 tok/s** (`tg64`) | **`+66.8%`** decode |
+
+---
+
+## Boot-to-GPU-to-App Architecture
+
+```mermaid
+flowchart LR
+    UEFI["UEFI Ring-0 Boot<br/>(loader.asm + BlockIO >4 GiB)"] --> GPU["PCIe BAR0 + VBIOS FWSEC<br/>R610 GSP-RM + GMMU v2 (0xC7C0/0xC7B5)"]
+    GPU --> SASS["SM86 SASS Engine<br/>(bm_qwen35 + qwen35-moe + PLE + MTP)"]
+    SASS --> HAL["hal/llm_ops.inc + chat_families.inc"]
+    HAL --> AGENT["Agent Harness<br/>(/effort + Tool Loop + /reset)"]
+    AGENT --> TINYC["Tiny C Compiler + 16-Slot RAM-FS<br/>(tiny_c.inc + app_fs.inc)"]
+    TINYC --> FB["1280x800 Split-Pane GOP FB<br/>(Chat + nvtop HUD + ~22 Hz App Canvas)"]
+    HAL --> NET["Pure-ASM Ethernet / TCP/IPv4 (:8080)<br/>(OpenAI SSE + /health + /apps/* + Web UI)"]
+```
+
+<details>
+<summary><b>Interactive OS Controls, Slash Commands &amp; Model Tools (Verified in <code>00-engine/baremetal/os/</code>)</b></summary>
+
+#### Keyboard Controls (Active Even During Token Generation)
+| Key | Action |
+|---|---|
+| `TAB` / `Ctrl+W` | Switch focus between Left Chat pane and Right Pane |
+| `F1` | Switch Right Pane to live `nvtop` GPU HUD (temp, P-state, PCIe link, VRAM, tok/s sparkline) |
+| `F2` | Switch Right Pane to RAM-FS App Launcher (`Up`/`Down` or `j`/`k` + `Enter`, or `1`–`9` to run) |
+| `F3` | Switch Right Pane to active C / Web app (preloaded with built-in `sysmon` on boot) |
+| `ESC` | Return focus to Left Chat pane |
+
+#### Slash Commands
+- `/effort off|low|high|xhigh` · `/think` — Set native Qwen4 reasoning effort with live violet `[THINK]` streaming **while preserving the live KV cache**
+- `/reset` — Factory reset: clears KV cache, chat log, theme, RAM-FS apps, and Web UI; restores HUD, chat focus, `effort=low`, and `tools=on`
+- `/clear` — Reset KV cache and clear chat log
+- `/tools` · `/apps` · `/hud` · `/focus` · `/stats` · `/net` · `/help` · `/shell` · `/reboot` · `/shutdown`
+
+#### Built-In Agent Tools (`agent_harness.inc`)
+- `inspect_os()` — Live theme, GPU telemetry, IP address, active pane/app, and installed apps
+- `set_theme({...})` — Instant RAM palette update (`default`, `matrix`, `doom`, `cyberpunk`, `amber`, `solar`, or custom colors)
+- `app_write(name, code, lang="c"|"web", open=true)` · `app_read(name)` · `app_list()` · `app_run(name)` — Atomic Ring-0 C compile & hot-reload (`<os.h>` canvas `464x664`) or HTML/JS served at `GET /apps/<name>`
+- `read_web_ui()` · `patch_web_ui(...)` — Live-edit the `:8080` Ring-0 Web Chat UI in RAM (`64 KiB` buffer)
+
+</details>
+
+---
+
+## Quick Start
+
+### 1. Build the Zero-Linux Bare-Metal AI OS (UEFI ISO for RTX 30xx / Ampere)
+
+```bash
+# Build host dependencies (no gcc, clang, libc, or CUDA toolkit needed)
+sudo apt-get install nasm binutils dosfstools mtools xorriso python3
+
+git clone https://github.com/alesha-pro/llm.asm.git && cd llm.asm
+
+# Qwen4-35B-A3B (primary GGUF + 11 GiB PLE N-gram shard) -> bootable UEFI ISO:
+make -C 00-engine/baremetal iso \
+  GGUF=/path/to/Qwen4-35B-A3B-UD-IQ4_XS.gguf \
+  PLE_GGUF=/path/to/Qwen4-35B-A3B-PLE.gguf \
+  TARGET=nvidia-ga10x \
+  ISO_OUT=llm-asm-qwen4.iso
+
+# Single-GGUF models (e.g. Qwen3.5-35B-A3B):
+make -C 00-engine iso MODEL=/path/to/Qwen3.5-35B-A3B-Q4_K_M.gguf TARGET=nvidia-ga10x OUT=llm-asm-35b.iso
+```
+
+Write the resulting ISO to a USB drive or attach it as a UEFI CD-ROM (`q35`, `OVMF`, VFIO GPU passthrough, RAM >= `1.5x` total GGUF/PLE size, standard VGA/GOP `1280x800` + optional COM1 serial). Supported Intel `e1000`/`e1000e` NICs (`8086:100E`, `10D3`, `100F`, `1004`) and Realtek RTL8168H/RTL8111H (`10EC:8168`, MAC XID `0x541`, [PHY caveat](00-engine/README.md#option-1-build--boot-the-zero-linux-uefi-iso-any-ampere-rtx-30xx--a-series)) expose `:8080` via DHCPv4 with a `192.168.1.250/24` fallback. Protected routes require the boot bearer token; see the [LAN console and API](00-engine/baremetal/README.md#lan-console-and-api).
+
+### 2. Build Static Linux GPU Binaries (Zero `libc`, Zero `libcuda.so`)
+
+```bash
+cd 00-engine
+make                   # Builds asm-llm-gpu, qwen35, multi-arch, asm-llm-server, llm-asm, asm-llm-gpu-os, BOOTX64.EFI
+make verify-static     # Verifies 0 dynamic libs, 0 libc, non-executable RW stack
+make test-cpu          # Runs HTTP server, CLI, and scheduler CPU test suites
+
+./bin/llm-asm serve /path/to/model.gguf -- --port 8080
+```
+
+### 3. Build Core Pure-ASM CPU, Bare-Metal CPU OS & Trainer Phases (`01`–`03`)
+
+```bash
+make all               # Builds Phase 1 (asm-llm, test_math), Phase 2 (asm-llm-os.elf), Phase 3 (asm-gpt-train)
+```
+
+---
+
+## What Else Is in This Repo
+
+Beyond the flagship bare-metal GPU OS, `llm.asm` spans seven zero-bloat low-level AI systems across bare metal, Ring `-1` hypervisors, Linux `6.12` eBPF, and pure x86-64 assembly:
+
+| Module | What It Is | Stack & Size | Verified Highlights |
+|---|---|---:|---|
+| [`00-engine/`](00-engine/) | **Bare-Metal GPU OS & Static GPU Engines** | Pure x86-64 NASM + SM86/SM89 SASS (`BOOTX64_QWEN35.EFI` / `BOOTX64.EFI`) | Flagship UEFI AI OS (`Qwen4-35B-A3B` & `Qwen3.5-35B-A3B`), static Linux `/dev/nvidia*` engines, `llm-asm` CLI, epoll HTTP/SSE server, paged/radix scheduler, [`sass-toolchain`](00-engine/tools/sass-toolchain/), and Ada [`SM89` unified target](00-engine/PORTING_SM89.md) |
+| [`01-qwen3-inference/`](01-qwen3-inference/) | **Qwen3-0.6B Linux CPU Engine** | **33.2 KB** (`33,248 B`) pure x86-64 NASM | `126.8 tok/s` peak on EPYC 7642 (`40T`), **`+18%..+36%` vs `llama.cpp` CPU**, `64/64` PyTorch greedy parity, supports `.asmbin` v1/v2 (`Q8_0`) & v4 (`Q4_0`/`Q4_K`), optional `AVX1=1` fallback |
+| [`02-baremetal-os/`](02-baremetal-os/) | **Bootable SMP CPU Bare-Metal OS** | **50 KB** (`50,668 B`) pure x86-64 NASM | `74–94 ms` cold boot, `134.9 tok/s` KVM (`16` vCPUs), Proxmox `0 GB` disk (`55.4 tok/s`), built-in [`usb2ps2.asm`](shared/usb/usb2ps2.asm) xHCI USB driver, `SSE2=1` / `AVX1=1` / `CHAT_SESSIONS=1..4` builds, `os-qwen35` for Qwen3.5-2B |
+| [`03-minigpt-train/`](03-minigpt-train/) | **From-Scratch Mini-GPT Trainer + TUI** | **33.9 KB** (`33,872 B`) pure x86-64 NASM | `27,662 tok/s` training (`24T` EPYC 7642), `1.0000000000` gradient cosine across all 21 tensors vs PyTorch CPU, live `80x24` UTF-8 Braille TUI |
+| [`04-ring1-kernel-surgeon/`](04-ring1-kernel-surgeon/) | **Ring `-1` AMD SVM Kernel Surgeon** | **75.4 KB** (`75,424 B`) NASM + freestanding zero-libc C | Type-1 hypervisor running `MiniCPM5-2B` across 24 NPT-isolated LAPIC cores to live-patch Linux Ring-0 `#PF`/`#DE`/`#UD` faults (`97.54%` pass@1, `0%` dangerous) |
+| [`05-ebpf-jev/`](05-ebpf-jev/) | **Linux `6.12` eBPF LSM Recurrent Guard** | **21.3 KB** (`21,280 B`) INT8 RNN in eBPF C | `5.65 µs` median hook latency, `0` floats, `21,457` verified insns, `500/500` `0-LSB` parity, `h[32]` across `fork`/`exec`, atomic weight hot-swap |
+| [`06-zero-app-os/`](06-zero-app-os/) | **Zero-App Ephemeral CPU OS** | **116 KB** (`119,256 B`, `19,363` lines NASM) | `0` preinstalled apps, `0` C, `0 GB` disk: `MiniCPM5-2B` generates x86-64 games (`uasm.asm`) into a Ring-3 `W^X/NX` sandbox + Ring-0 `#PF`/`#UD` self-healing ([ISO & weights](https://huggingface.co/alesha-pro/I-Deleted-Linux-ZeroApp-2B)) |
+| [`shared/`](shared/) | **Shared x86-64 Assembly Core** | `12,323` lines across 14 NASM files | Reusable `math.asm`, `matmul.asm`, `matmul_sse2.asm`, `transformer.asm`, `tokenizer.asm`, `pretok.asm`, `threads.asm`, `usb2ps2.asm`, `ctxshift.asm`, and `syscalls.asm` |
+| [`scripts/`](scripts/) & [`tests/`](tests/) | **Tooling, Exporters & QA Harnesses** | Python + Shell + C++ reference | `.asmbin` exporters, ISO/UEFI image builders, ISA profile checks (`check_isa.py`), differential parity & benchmark suites |
+
+<details>
+<summary><b>CPU Benchmarks, Bare-Metal CPU OS Screenshots, Braille TUI &amp; Build Quick Reference</b></summary>
+
+#### `Qwen3-0.6B Q8_0` CPU Decode (AMD EPYC 7642, CPU-only, `.asmbin` v2 `613.66 MiB`, `pp34 / tg64`, 3-run avg)
+| Threads | `llm.asm` (`FAST_Q8=0`) | `llama.cpp` (`Q8_0`) | **`llm.asm` (`FAST_Q8=1`)** | **vs `llama.cpp`** | **Bare-Metal OS KVM** |
 |---:|---:|---:|---:|---:|---:|
 | **1** | 7.18 tok/s | 16.63 tok/s | **20.70 tok/s** | **1.24x (+24.5%)** | **23.67 tok/s** |
 | **4** | 28.12 tok/s | 51.08 tok/s | **69.24 tok/s** | **1.36x (+35.6%)** | **78.89 tok/s** |
 | **8** | 53.09 tok/s | 80.79 tok/s | **103.64 tok/s** | **1.28x (+28.3%)** | **118.08 tok/s** |
 | **16** | 77.50 tok/s | 103.03 tok/s | **121.86 tok/s** | **1.18x (+18.3%)** | **134.94 tok/s** |
-| **24** | 91.88 tok/s | 104.11 tok/s | **123.72 tok/s** | **1.19x (+18.8%)** | **132.90 tok/s** |
-| **32** | 96.63 tok/s | 103.82 tok/s | **122.51 tok/s** | **1.18x (+18.0%)** | **133.75 tok/s** |
-| **40** | 98.50 tok/s | 105.08 tok/s | **125.86 tok/s** *(peak 126.81)* | **1.20x (+19.8%)** | - |
+| **40** | 98.50 tok/s | 105.08 tok/s | **125.86 tok/s** *(peak 126.81)* | **1.20x (+19.8%)** | — |
 
-<sub>`FAST_Q8=1` uses an INT8xINT8 AVX2+F16C kernel (`vpmaddubsw`/`vpmaddwd`, `.asmbin` v2 FP16 block scales via `vcvtph2ps`), contiguous head-major KV-cache, and parallel GQA; Bare-Metal OS gains another ~10% from 2 MiB huge-page identity mapping (bit-exact across all thread counts).</sub>
-
-<sub>Prompt prefill runs in batches of 32 tokens (each weight row streamed once per batch, logits bit-identical to token-by-token prefill): 667-token prompt on a Ryzen 9 7900, 60.8 -> 163.7 tok/s at 2 threads (2.7x) and 52.2 -> 372.0 tok/s at 8 threads (7.1x) vs `--no-batch`; decode, measured above, is unchanged.</sub>
-
----
-
-## Proof
-
+#### Phase 2 Bare-Metal CPU OS Captures
 <table>
 <tr>
 <td align="center" width="50%">
@@ -81,9 +238,7 @@
 </tr>
 </table>
 
-<details>
-<summary><b>Phase 3: Live 80x24 UTF-8 Braille TUI (<code>build/asm-gpt-train</code>, pure assembly)</b></summary>
-
+#### Phase 3 Live `80x24` UTF-8 Braille TUI (`build/asm-gpt-train`, Pure Assembly)
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ asm-gpt-train │ 100% Pure x86-64 Assembly (Zero libc, AVX2+FMA)              │
@@ -103,46 +258,16 @@
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Step 400/400 [████████████████████████████] 100% │ elapsed 35.2s             │
 │ loss=1.6604  val=1.8399  best=1.8399  gnorm=0.53  lr=0.000200  25470 tok/s   │
-├─ Live Sample (step 400) ─────────────────────────────────────────────────────┤
-│ ROMEO:                                                                       │
-│ Nay, to lond, in if as my kears, some with death.                            │
-│                                                                              │
-│ DUKE VINCENTIO:                                                              │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
-</details>
-
----
-
-## Quick Start
-
-```bash
-git clone https://github.com/alesha-pro/llm.asm.git && cd llm.asm
-make all   # Builds Phase 1 (asm-llm, test_math), Phase 2 (asm-llm-os.elf), Phase 3 (asm-gpt-train)
-```
-
-- **00 · Bare-Metal GPU Engine & UEFI OS (`528 KB`, Pure NASM + SM86 SASS):** `make -C 00-engine engine` (zero-libc Linux binaries) or `make -C 00-engine/baremetal qwen35-efi` (Zero-Linux UEFI ISO for RTX 3090, `Qwen3.6-35B-A3B` / `Qwen3.5-35B-A3B` + `e1000` OpenAI API & Web Chat) → [00-engine/README.md](00-engine/README.md)
-- **01 · Qwen3 Inference (`33.2 KB`):** `python3 scripts/export_weights.py --model-dir models/qwen3-0.6b-bf16 --out models/qwen3-0.6b-q8_0.asmbin --scale-dtype fp16 && ./build/asm-llm -m models/qwen3-0.6b-q8_0.asmbin --chat -t 16` → [01-qwen3-inference/README.md](01-qwen3-inference/README.md)
-- **02 · Bare-Metal OS (`39.2 KB`):** `make os-run MODEL=models/qwen3-0.6b-q8_0.asmbin SMP=16` *(or `make os-iso` for BIOS+UEFI ISO; Qwen3.5-2B runs on a separate kernel, `make os-qwen35`)* → [02-baremetal-os/README.md](02-baremetal-os/README.md)
-  - **USB boot:** there is no prebuilt ISO to download - build it with `make os-iso MODEL=models/qwen3-0.6b-q8_0.asmbin` (needs the `grub-pc-bin`, `grub-efi-amd64-bin`, `mtools`, `xorriso` packages from the 02 README). It produces a hybrid BIOS+UEFI ISO at `build/asm-llm-os.iso` (~661 MiB); write that file to a USB stick (e.g. `dd`, Rufus, or balenaEtcher) and boot the machine from USB. Full steps: `02-baremetal-os/README.md`, Option B.
-- **03 · Mini-GPT Trainer (`33.9 KB`):** `./build/asm-gpt-train --data data/tinyshakespeare.txt --steps 400 --seq 128 -t 16 --save checkpoints/shakespeare.ckpt` → [03-minigpt-train/README.md](03-minigpt-train/README.md)
-- **04 · Ring `-1` Kernel Surgeon (`75.4 KB`):** `cd 04-ring1-kernel-surgeon && make hv && python3 verifier/kvm_verifier.py --selftest` → [04-ring1-kernel-surgeon/README.md](04-ring1-kernel-surgeon/README.md)
-- **05 · Linux `6.12` eBPF LSM (`21.3 KB`):** `cd 05-ebpf-jev && bash testbed/build.sh && testbed/run_vm.sh verify` → [05-ebpf-jev/README.md](05-ebpf-jev/README.md)
-- **06 · Zero-App Ephemeral OS (`113 KB`, Pure NASM):** `cd 06-zero-app-os && make && make iso` *(weights + ready-to-boot ISO on [Hugging Face](https://huggingface.co/alesha-pro/I-Deleted-Linux-ZeroApp-2B))* → [06-zero-app-os/README.md](06-zero-app-os/README.md)
-
-<details>
-<summary><b>System Requirements, Repository Layout &amp; Verification Summary</b></summary>
-
-- **Requirements:** x86-64 CPU with **AVX2 + FMA + F16C** (Phases 1–2 also build for AVX + SSE4.1 only with `AVX1=1`, Sandy / Ivy Bridge: [details](01-qwen3-inference/README.md#avx1-build-for-sandy-bridge--ivy-bridge-avx11); `make BUILD=build-sse2 SSE2=1 os` builds the bare-metal OS for any x86-64 CPU, SSE2 only, checked by `scripts/check_isa.py --profile sse2`), `nasm`, and GNU `binutils` (`ld`, `objcopy`). Phase 2 ISOs use `grub-mkrescue` (`grub-pc-bin`, `grub-efi-amd64-bin`, `mtools`, `xorriso`) and `qemu-system-x86_64` (KVM). Phase 4 requires AMD SVM + NPT (`nested=1`) and kernel headers; Phase 5 targets Linux `6.12` (`CONFIG_BPF_LSM=y`). Python (`numpy`, optional `torch`/`transformers`) is only used for offline weight export and reference harnesses.
-- **Repository Map:** [`00-engine/`](00-engine/) (Zero-Linux Bare-Metal GPU Engine, SM86 SASS kernels, UEFI OS, `e1000` TCP/HTTP/SSE stack, HAL & porting guide), [`shared/`](shared/) (3,857-line shared NASM core reused across Phases 1–3), [`01-qwen3-inference/`](01-qwen3-inference/), [`02-baremetal-os/`](02-baremetal-os/), [`03-minigpt-train/`](03-minigpt-train/), [`04-ring1-kernel-surgeon/`](04-ring1-kernel-surgeon/), [`05-ebpf-jev/`](05-ebpf-jev/), [`06-zero-app-os/`](06-zero-app-os/), [`scripts/`](scripts/), [`assets/`](assets/), [`Makefile`](Makefile).
-- **Verification Highlights:**
-  - **Phase 1:** `FAST_Q8=1` matches PyTorch FP32 `Qwen3-0.6B` (`cosine = 0.9996517`, `64/64` exact greedy tokens; `FAST_Q8=0` hits `1.000000000` vs Python Q8_0), deterministic across `1T..40T`.
-  - **Phase 2:** 100% token-exact & byte-identical to Phase 1 across `1..32` KVM vCPUs (`134.9 tok/s` at 16 vCPUs) and real Proxmox VE (`55.4 tok/s`, `0 GB` disk).
-  - **Phase 3:** `1.0000000000` min cosine (`3.35e-8` worst max diff) across all 21 gradient tensors vs PyTorch CPU; 10-step AdamW `max_loss_diff = 4.77e-7`; `val_loss 4.19 -> 1.51` in 4 min.
-  - **Phase 4:** MiniCPM5-2B GRPO achieves `97.54%` pass@1 (`119/122` unseen scenarios vs `16.39%` base, `0%` dangerous continues) and live Ring `-1` `#PF`/`#DE`/`#UD` patching over 24 LAPIC cores.
-  - **Phase 5:** Passed Linux `6.12.118` eBPF verifier (`74` / `5,775` / `6,035` / `21,457` insns / 1M limit, `0` floats, `0` tail calls), `500/500` `0-LSB` parity, `0` false denies / 1,000 across 3,840 unseen workflows (`75%` strict-gate recall, `0.947` evasion F1), and live atomic hot-swap.
-  - **Phase 6:** `115,160 B` (`113 KB`) 100% pure handwritten NASM (`19,138` lines, `0` C, `0` `gcc`), beats `GCC -O3` by `+11.6%` prefill (`277.6` vs `248.7 tok/s`) and `+9.6%` decode (`37.6` vs `34.3 tok/s`) with byte-exact parity, `142.8x` bare-metal Prefix KV-Cache (`13.3s -> 93 ms`), `90.0%` `v2.1` surgical `PATCH@1`, and live 0-shot Flappy Bird / Tetris / Arkanoid on a diskless 2014 Xeon Proxmox VM.
+#### Quick Per-Phase Commands
+- **01 · Qwen3 CPU Inference:** `python3 scripts/export_weights.py --model-dir models/qwen3-0.6b-bf16 --out models/qwen3-0.6b-q8_0.asmbin --scale-dtype fp16 && ./build/asm-llm -m models/qwen3-0.6b-q8_0.asmbin --chat -t 16` → [01-qwen3-inference/README.md](01-qwen3-inference/README.md)
+- **02 · Bare-Metal CPU OS:** `make os-run MODEL=models/qwen3-0.6b-q8_0.asmbin SMP=16` (`make os-iso` for hybrid BIOS+UEFI USB ISO; `make os-qwen35` for Qwen3.5-2B; `make BUILD=build-sse2 SSE2=1 os` for SSE2 baseline) → [02-baremetal-os/README.md](02-baremetal-os/README.md)
+- **03 · Mini-GPT Trainer:** `./build/asm-gpt-train --data data/tinyshakespeare.txt --steps 400 --seq 128 -t 16 --save checkpoints/shakespeare.ckpt` → [03-minigpt-train/README.md](03-minigpt-train/README.md)
+- **04 · Ring `-1` Kernel Surgeon:** `cd 04-ring1-kernel-surgeon && make hv && python3 verifier/kvm_verifier.py --selftest` → [04-ring1-kernel-surgeon/README.md](04-ring1-kernel-surgeon/README.md)
+- **05 · Linux `6.12` eBPF LSM:** `cd 05-ebpf-jev && bash testbed/build.sh && testbed/run_vm.sh verify` → [05-ebpf-jev/README.md](05-ebpf-jev/README.md)
+- **06 · Zero-App Ephemeral OS:** `cd 06-zero-app-os && make && make iso` → [06-zero-app-os/README.md](06-zero-app-os/README.md)
 
 </details>
 
@@ -151,17 +276,17 @@ make all   # Builds Phase 1 (asm-llm, test_math), Phase 2 (asm-llm-os.elf), Phas
 ## Ecosystem
 
 **Built on `llm.asm`:**
-- [`ringzero`](https://github.com/tcsenpai/ringzero) - Rust `no_std` Limine OS running the `llm.asm` engine in ring 0.
-- [`jpr5/llm.asm`](https://github.com/jpr5/llm.asm) - AArch64 Linux port of Phase 01 in pure A64 assembly (AWS Graviton, Apple silicon), byte-identical to the x86 engine in its exact mode, plus an HTTP front end and amd64/arm64 container images.
-- [`sapotero/llm.asm-macos`](https://github.com/sapotero/llm.asm-macos) - native macOS (Apple silicon) port of Phase 01 in AArch64 assembly.
-- [`sidx04/llm.asm` (`riscv` branch)](https://github.com/sidx04/llm.asm/tree/riscv) - RISC-V (RV64GC, LP64D) Linux port of Phase 01 in pure riscv64 assembly, built on the AArch64 port above.
-- [`pochi111222/llm.asm-extended`](https://github.com/pochi111222/llm.asm-extended) - UEFI-native bare-metal OS based on `llm.asm`, with 64-bit memory management above 4 GiB and 1-4 core inference.
+- [`ringzero`](https://github.com/tcsenpai/ringzero) — Rust `no_std` Limine OS running the `llm.asm` engine in ring 0.
+- [`jpr5/llm.asm`](https://github.com/jpr5/llm.asm) — AArch64 Linux port of Phase 01 in pure A64 assembly (AWS Graviton, Apple silicon), byte-identical to the x86 engine in its exact mode, plus an HTTP front end and amd64/arm64 container images.
+- [`sapotero/llm.asm-macos`](https://github.com/sapotero/llm.asm-macos) — native macOS (Apple silicon) port of Phase 01 in AArch64 assembly.
+- [`sidx04/llm.asm` (`riscv` branch)](https://github.com/sidx04/llm.asm/tree/riscv) — RISC-V (RV64GC, LP64D) Linux port of Phase 01 in pure riscv64 assembly, built on the AArch64 port above.
+- [`pochi111222/llm.asm-extended`](https://github.com/pochi111222/llm.asm-extended) — UEFI-native bare-metal OS based on `llm.asm`, with 64-bit memory management above 4 GiB and 1-4 core inference.
 
-Building an external port, language binding, or downstream OS on `llm.asm`? Host it in your own repository and open an issue or PR with a link so we can list it here.
+Want to port `llm.asm` to a new GPU (RTX 4090 `sm89`, RTX 5090 `sm120`, AMD RDNA3, Intel Arc)? Start with [`00-engine/PORTING_GPU.md`](00-engine/PORTING_GPU.md) and [`00-engine/PORTING_SM89.md`](00-engine/PORTING_SM89.md). Building an external port, language binding, or downstream OS? Host it in your own repository and open an issue or PR with a link to list it here.
 
 ## Contributing
 
-We keep `main` strictly focused on zero-bloat x86-64 assembly, bare-metal OSes, hypervisors, and in-kernel ML with hard numerical verification. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a PR.
+We keep `main` strictly focused on zero-bloat x86-64 assembly, hand-assembled GPU SASS, bare-metal OSes, hypervisors, and in-kernel ML with hard numerical verification. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a PR.
 
 **License:** [MIT](LICENSE)
 

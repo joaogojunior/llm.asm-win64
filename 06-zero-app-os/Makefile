@@ -17,6 +17,9 @@ OBJS := \
 	$(BUILD)/avx_asm.o \
 	$(BUILD)/ap_trampoline.o \
 	$(BUILD)/drivers.o \
+	$(BUILD)/usb2ps2.o \
+	$(BUILD)/xhci.o \
+	$(BUILD)/xhci_drivers_hid.o \
 	$(BUILD)/sandbox.o \
 	$(BUILD)/uasm.o \
 	$(BUILD)/demos.o \
@@ -39,6 +42,9 @@ $(BUILD):
 
 $(BUILD)/%.o: $(SRC_DIR)/%.asm $(SRC_DIR)/constants.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/usb2ps2.o $(BUILD)/xhci.o $(BUILD)/xhci_drivers_hid.o: $(BUILD)/%.o: ../shared/usb/%.asm ../shared/usb/xhci.inc | $(BUILD)
+	$(NASM) $(AFLAGS) -I../shared/usb/ $< -o $@
 
 $(ELF64): $(OBJS) linker.ld
 	$(LD) $(LDFLAGS) $(OBJS) -o $@

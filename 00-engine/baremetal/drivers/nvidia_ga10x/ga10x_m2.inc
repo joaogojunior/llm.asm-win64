@@ -887,12 +887,12 @@ ga102_run_m2:
     show32 k_m2_mbuf,eax
     call nl
 
-    ; PERF_BOOST_2X (flags=0x52, duration=0 -> max clocks!)
+    ; PERF_BOOST_2X (flags=0x52, duration=3600s -> lock P0 max clocks!)
     lea rdi,[m2_rpc_body]
     mov esi,[m2_static_sum+24]
     mov edx,[m2_static_sum+40]
     mov ecx,0x52
-    xor r8d,r8d
+    mov r8d,3600
     call perf_boost
     lea rdi,[m2_rpc_body]
     mov esi,48

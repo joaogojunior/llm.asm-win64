@@ -46,11 +46,13 @@ embed_tokens (FLAG_TIED_EMB). Offset 120 is reserved (Q4, .asmbin v4).
 
 Qwen3.5 (hybrid Gated DeltaNet + gated full attention, e.g. Qwen3.5-2B) is
 detected from config.json and written as v3 (needs the kernel built with
-MODEL_ARCH=qwen35).
+MODEL_ARCH=qwen35). With --quant q4_0 (and optionally --q8-keep) its W_proj
+(qkv), W_out (o), W_gateup and W_down slots are written Q4_0, still as v3:
+flags2 FLAG2_EXT_QUANT (4) plus the per-slot weight types in the descriptor.
 
 Usage:
   Qwen3-0.6B  -> v2 (FP16 scales, default) or v1 (--scale-dtype fp32); the original uniform-layer layout.
-  Qwen3.5-2B  -> v3, auto-detected from config.json (needs the kernel built with MODEL_ARCH=qwen35).
+  Qwen3.5-2B, Qwen3.8-27B -> v3, auto-detected from config.json (needs the kernel built with MODEL_ARCH=qwen35).
   python3 scripts/export_weights.py --model-dir models/qwen3-0.6b-bf16 --out models/qwen3-0.6b-q8_0.asmbin
   python3 scripts/export_weights.py --model-dir models/qwen3.5-2b-bf16 --out models/qwen35-2b-q8_0-v3.asmbin
 
@@ -105,6 +107,7 @@ FLAG_QK_NORM = 2
 FLAG_FP16_SCALES = 4
 FLAG2_ATTN_OUT_GATE = 1
 FLAG2_NORMS_1PW_BAKED = 2
+FLAG2_EXT_QUANT = 4  # v3: the descriptor's u32 after the type holds the weight type of slots 2..5
 LAYER_TYPE_FULL_ATTN = 0
 LAYER_TYPE_LINEAR_ATTN = 1
 FLAG_Q4_LAYERS = 8
@@ -113,12 +116,14 @@ FLAG_Q4K = 32  # Q4 layer projections use Q4_K; embedding Q4 is always Q4_0
 VERSION_V4 = 4
 HEADER_SIZE = 128
 HEADER_SIZE_V3 = 256
-DESC_STRIDE = 136  # u32 type, u32 reserved, 16 x u64 absolute file offsets
+DESC_STRIDE = 136  # u32 type, u32 qtypes (2 bits at bit 2*slot: 0 Q8_0, 1 Q4_0), 16 x u64 absolute file offsets
 N_DESC_SLOTS = 16
 TOK_HEADER_SIZE = 64
 HT_BITS = 19
 HT_SIZE = 1 << HT_BITS  # 524,288 slots for 151,387 merges (load factor ~0.289)
 HT_MASK = HT_SIZE - 1
+# Bound linear probing even below capacity. Stock Qwen3 needs at most 13 probes.
+MAX_MERGE_PROBES = 128
 FIB_MULT = 0x9E3779B97F4A7C15
 
 
@@ -413,10 +418,6 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int, tok_cfg_path: str 
     b2u = bytes_to_unicode()
     u2b = {v: k for k, v in b2u.items()}
 
-    # 1. byte_to_tok[256]
-    byte_to_tok = np.array([vocab[b2u[b]] for b in range(256)], dtype=np.uint32)
-
-    # 2. Raw decoded UTF-8 byte string for every token ID 0..vocab_size-1
     tok_raw = [b""] * vocab_size
     for piece, tid in vocab.items():
         if tid < vocab_size:
@@ -431,7 +432,24 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int, tok_cfg_path: str 
                 if int(k) < vocab_size and not tok_raw[int(k)]:
                     tok_raw[int(k)] = v["content"].encode("utf-8")
 
-    tok_offsets = np.zeros(vocab_size + 1, dtype=np.uint32)
+    return pack_tokenizer_blob(vocab, merges, tok_raw)
+
+
+def pack_tokenizer_blob(vocab, merges, tok_raw) -> bytes:
+    """Pack byte-alphabet vocabulary, ranked merges, and decoded pieces for .asmbin."""
+    if len(merges) >= HT_SIZE:
+        raise ExportError(f"tokenizer has {len(merges)} merges; table must have an empty slot")
+
+    # 1. byte_to_tok[256]
+    b2u = bytes_to_unicode()
+    try:
+        byte_to_tok = np.array([vocab[b2u[b]] for b in range(256)], dtype="<u4")
+    except KeyError as e:
+        raise ExportError(f"tokenizer is missing byte symbol {e.args[0]!r}") from e
+
+    # 2. Raw decoded UTF-8 byte strings in token ID order
+    vocab_size = len(tok_raw)
+    tok_offsets = np.zeros(vocab_size + 1, dtype="<u4")
     chunks = []
     cur = 0
     for tid in range(vocab_size):
@@ -451,17 +469,22 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int, tok_cfg_path: str 
     max_probe = 0
     total_probes = 0
     for rank, m in enumerate(merges):
-        if isinstance(m, list):
-            a, b = m[0], m[1]
-        else:
-            a, b = m.split(" ")
-        ia = vocab[a]
-        ib = vocab[b]
-        ic = vocab[a + b]
+        pair = m.split(" ") if isinstance(m, str) else m
+        if len(pair) != 2 or not all(pair):
+            raise ExportError(f"tokenizer merge {rank}: expected two nonempty pieces")
+        a, b = pair
+        try:
+            ia, ib, ic = vocab[a], vocab[b], vocab[a + b]
+        except KeyError as e:
+            raise ExportError(f"tokenizer merge {rank}: unknown piece {e.args[0]!r}") from e
         key = (ia << 32) | ib
         slot = ((key * FIB_MULT) & 0xFFFFFFFFFFFFFFFF) >> (64 - HT_BITS)
         probes = 1
         while ht_rank[slot] != 0xFFFFFFFF:
+            if ht_keys[slot] == key:
+                raise ExportError(f"tokenizer merge {rank}: duplicate pair {m!r}")
+            if probes == MAX_MERGE_PROBES:
+                raise ExportError(f"tokenizer merge {rank}: merge table probe limit ({MAX_MERGE_PROBES}) exceeded")
             slot = (slot + 1) & HT_MASK
             probes += 1
         ht_keys[slot] = key
@@ -473,7 +496,7 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int, tok_cfg_path: str 
 
     print(
         f"Tokenizer: {len(merges)} merges in {HT_SIZE} slots "
-        f"(load={len(merges)/HT_SIZE:.3f}, avg_probe={total_probes/len(merges):.2f}, max_probe={max_probe}), "
+        f"(load={len(merges)/HT_SIZE:.3f}, avg_probe={total_probes/max(1, len(merges)):.2f}, max_probe={max_probe}), "
         f"tok_bytes={len(tok_bytes):,} B"
     )
 
@@ -511,6 +534,7 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int, tok_cfg_path: str 
 
 # Engine limits
 MAX_K = 16384            # Q8_MAX_K: longest matrix row (dim, hidden_dim, n_heads*head_dim)
+MAX_K_V3 = 32768         # the qwen35 kernel's limit (MODEL_MAX_K with -DQWEN35), .asmbin v3 only
 MAX_LAYERS = 255
 TOK_THINK_END = 151668   # highest special token id the engines hardcode
 CHUNK_ELEMS = 1 << 23    # elements quantized per step (bounds peak RAM)
@@ -1028,10 +1052,21 @@ def is_qwen35(cfg: dict) -> bool:
     return "linear_attention" in layer_types or tcfg.get("model_type", "").startswith("qwen3_5")
 
 
-def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_dtype: str = "fp16"):
+def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_dtype: str = "fp16",
+                    quant: str = "q8_0", q8_keep=(), q4_search: str = "rmse"):
     t0 = time.time()
     use_fp16 = scale_dtype == "fp16"
     version = VERSION_V3
+    # Q4_0 slots (flags2 FLAG2_EXT_QUANT): descriptor slot of each projection group
+    slot_of = {"qkv": 2, "o": 3, "gate_up": 4, "down": 5}
+    q4_slots = set(slot_of.values()) if quant == "q4_0" else set()
+    for g in q8_keep:
+        if g not in slot_of:
+            raise ExportError(f"unknown --q8-keep group {g!r} (use qkv,o,gate_up,down)")
+        q4_slots.discard(slot_of[g])
+    if q4_slots and not use_fp16:
+        raise ExportError("Q4_0 requires --scale-dtype fp16")
+    qtypes = sum(1 << 2 * slot for slot in q4_slots)
     with open(os.path.join(model_dir, "config.json"), "r") as f:
         cfg = json.load(f)
     tcfg = cfg.get("text_config", cfg)
@@ -1053,18 +1088,17 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
     rope_theta = float(rp["rope_theta"] if "rope_theta" in rp else tcfg["rope_theta"])
     rot_dim = int(head_dim * float(rp.get("partial_rotary_factor", 1.0)))
     tie_emb = bool(cfg.get("tie_word_embeddings", tcfg.get("tie_word_embeddings", True)))
-    if not tie_emb:
-        raise ExportError("tie_word_embeddings is false (untied lm_head); the .asmbin v3 layout has no "
-                          "separate lm_head slot, so this model is not supported")
     n_lk, n_lv = int(tcfg.get("linear_num_key_heads", 0)), int(tcfg.get("linear_num_value_heads", 0))
     lk_dim, lv_dim = int(tcfg.get("linear_key_head_dim", 0)), int(tcfg.get("linear_value_head_dim", 0))
     conv_k = int(tcfg.get("linear_conv_kernel_dim", 0))
     gate = bool(tcfg.get("attn_output_gate", False)) and is35
     one_pw = 1.0 if is35 else 0.0  # Qwen3.5 RMSNorm is x*(1+w): bake +1.0 (all but the DeltaNet gated norm)
     if is35:
-        assert n_lk == n_lv and lk_dim == lv_dim, "Hv != Hk needs a head-repeat, not supported by this layout"
+        assert n_lv % n_lk == 0 and lk_dim == lv_dim, "Hv must be a multiple of Hk"
     mask = sum(1 << l for l, t in enumerate(layer_types) if t == "linear_attention")
     assert n_layers <= 64
+    if q4_slots and any(k % 64 for k in (dim, hidden_dim, n_heads * head_dim)):
+        raise ExportError("Q4_0 requires dim, intermediate_size and n_heads * head_dim to be multiples of 64")
 
     ck = Checkpoint(model_dir)
     tok_path = os.path.join(model_dir, "tokenizer.json")
@@ -1085,13 +1119,17 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
             out.write(arr.astype("<f4").tobytes())
             return off
 
-        def put_q8(mats, K):
-            """Quantize and write [M_i, K] matrices back to back (rows chunked: bounded memory). Returns start offset."""
+        def put_q8(mats, K, slot=None):
+            """Quantize and write [M_i, K] matrices back to back (rows chunked: bounded memory), Q4_0 when slot is
+            in q4_slots. Returns start offset."""
             off = pad64(out)
             for m in mats:
-                assert m.ndim == 2 and m.shape[1] == K and K % 32 == 0 and K <= 16384, m.shape
+                assert m.ndim == 2 and m.shape[1] == K and K % 32 == 0 and K <= MAX_K_V3, m.shape
                 for r in range(0, m.shape[0], 8192):
-                    out.write(quantize_matrix_q8_0_row_split(m[r:r + 8192], scale_dtype=scale_dtype))
+                    if slot in q4_slots:
+                        out.write(quantize_matrix_q4_0_row_split(m[r:r + 8192], search=q4_search))
+                    else:
+                        out.write(quantize_matrix_q8_0_row_split(m[r:r + 8192], scale_dtype=scale_dtype))
             return off
 
         def q8_tensor(name, shape):
@@ -1124,6 +1162,11 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
         print(f"Quantizing embed_tokens ({vocab_size}, {dim}) -> Q8_0 (scale_dtype={scale_dtype}, v{version})...")
         for r in range(0, vocab_size, 8192):
             out.write(quantize_matrix_q8_0_row_split(T(ename, r, min(r + 8192, vocab_size)), scale_dtype=scale_dtype))
+        off_lm_head = 0
+        if not tie_emb:  # untied (e.g. Qwen3.8-27B): Q8_0 [vocab, dim] at header offset 112
+            off_lm_head = pad64(out)
+            print(f"Quantizing untied lm_head ({vocab_size}, {dim}) -> Q8_0 (scale_dtype={scale_dtype})...")
+            write_q8_matrix(out, ck, "lm_head.weight", (vocab_size, dim), scale_dtype)
 
         # 3. Transformer layers: each tensor 64-byte aligned, located only through the descriptor table
         off_layers = pad64(out)
@@ -1160,17 +1203,17 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
                     q, g = q[:, 0].reshape(-1, dim), q[:, 1].reshape(-1, dim)
                 k = q8_tensor(a + "k_proj.weight", (n_kv_heads * head_dim, dim))
                 v = q8_tensor(a + "v_proj.weight", (n_kv_heads * head_dim, dim))
-                s[2] = put_q8([q, k, v] + ([g] if gate else []), dim)
-                s[3] = put_q8([q8_tensor(a + "o_proj.weight", (dim, n_heads * head_dim))], n_heads * head_dim)
+                s[2] = put_q8([q, k, v] + ([g] if gate else []), dim, 2)
+                s[3] = put_q8([q8_tensor(a + "o_proj.weight", (dim, n_heads * head_dim))], n_heads * head_dim, 3)
             else:
                 s[2] = put_q8([q8_tensor(a + "in_proj_qkv.weight", (C, dim)),
-                               q8_tensor(a + "in_proj_z.weight", (zdim, dim))], dim)
-                s[3] = put_q8([q8_tensor(a + "out_proj.weight", (dim, zdim))], zdim)
+                               q8_tensor(a + "in_proj_z.weight", (zdim, dim))], dim, 2)
+                s[3] = put_q8([q8_tensor(a + "out_proj.weight", (dim, zdim))], zdim, 3)
             s[4] = put_q8([q8_tensor(p + "mlp.gate_proj.weight", (hidden_dim, dim)),
-                           q8_tensor(p + "mlp.up_proj.weight", (hidden_dim, dim))], dim)
-            s[5] = put_q8([q8_tensor(p + "mlp.down_proj.weight", (dim, hidden_dim))], hidden_dim)
+                           q8_tensor(p + "mlp.up_proj.weight", (hidden_dim, dim))], dim, 4)
+            s[5] = put_q8([q8_tensor(p + "mlp.down_proj.weight", (dim, hidden_dim))], hidden_dim, 5)
             pad64(out)
-            descs.append(struct.pack("<II16Q", ltype, 0, *s))
+            descs.append(struct.pack("<II16Q", ltype, qtypes, *s))
             assert len(descs[-1]) == DESC_STRIDE
             if (l + 1) % 7 == 0 or l == n_layers - 1:
                 print(f"  Exported layer {l + 1}/{n_layers}", flush=True)
@@ -1194,7 +1237,7 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
         flags = (FLAG_TIED_EMB if tie_emb else 0) | FLAG_QK_NORM | (FLAG_FP16_SCALES if use_fp16 else 0)
         eos_1, eos_2 = (tids["im_end"], tids["endoftext"]) if is35 else (151645, 151643)  # <|im_end|>, <|endoftext|>
         header = struct.pack(
-            "<4sIIIIIIIIIffIIIIQQQQQQ16s",
+            "<4sIIIIIIIIIffIIIIQQQQQQQ8s",
             MAGIC,
             version,
             dim,
@@ -1217,7 +1260,8 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
             layer_stride,
             off_final_norm,
             file_size,
-            b"\x00" * 16,
+            off_lm_head,
+            b"\x00" * 8,
         )
         assert len(header) == 128
         # v3 extension (offsets 128..): layer table, type map, linear-attn dims, rotary, flags2
@@ -1228,7 +1272,8 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
             n_lk, n_lv, lk_dim, lv_dim,
             conv_k,
             rot_dim,  # Qwen3: head_dim (full rotary); Qwen3.5: 64
-            (FLAG2_ATTN_OUT_GATE if gate else 0) | (FLAG2_NORMS_1PW_BAKED if is35 else 0),
+            (FLAG2_ATTN_OUT_GATE if gate else 0) | (FLAG2_NORMS_1PW_BAKED if is35 else 0)
+            | (FLAG2_EXT_QUANT if qtypes else 0),
             0,
         )
         assert len(header) == 176  # 172..175 pad (the trailing 0 u32)
@@ -1244,7 +1289,8 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
 
     dt = time.time() - t0
     print(f"\nExport complete: {out_path}")
-    print(f"  Format       : .asmbin v{version} (scale_dtype={scale_dtype}, flags=0x{flags:x})")
+    print(f"  Format       : .asmbin v{version} (scale_dtype={scale_dtype}, flags=0x{flags:x}, "
+          f"Q4_0 slots={sorted(q4_slots) or 'none'})")
     print(f"  Total size   : {file_size:,} bytes ({file_size / (1024**2):.2f} MiB)")
     print(f"  off_tokenizer: {off_tokenizer:,}")
     print(f"  off_embed    : {off_embed:,}")
@@ -1266,7 +1312,7 @@ def main():
     ap.add_argument("--scale-dtype", choices=["fp16", "fp32"], default="fp16",
                     help="Per-block Q8_0 scale dtype (fp16 -> v2 compact, fp32 -> v1 legacy)")
     ap.add_argument("--quant", choices=["q8_0", "q4_0", "q4_k"], default="q8_0",
-                    help="Weight type of the per-layer projections (q4_0 / q4_k -> .asmbin v4)")
+                    help="Weight type of the per-layer projections (q4_0 / q4_k -> .asmbin v4; Qwen3.5: q4_0 slots in v3)")
     ap.add_argument("--embed-quant", choices=["q8_0", "q4_0"], default="q8_0",
                     help="Weight type of the tied embedding / LM head")
     ap.add_argument("--q8-keep", default="",
@@ -1279,10 +1325,13 @@ def main():
     try:
         with open(os.path.join(args.model_dir, "config.json"), "r") as f:
             cfg = json.load(f)
-        if is_qwen35(cfg):  # Qwen3.5 is Q8_0 v3 only; Q4 is the dense v4 path
-            if args.quant != "q8_0" or args.embed_quant != "q8_0":
-                raise ExportError("Qwen3.5 export is Q8_0 only (.asmbin v3); Q4 is the dense v4 path")
-            export_model_v3(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype)
+        if is_qwen35(cfg):  # Qwen3.5 is v3; --quant q4_0 writes Q4_0 slots (flags2 FLAG2_EXT_QUANT)
+            if args.quant == "q4_k" or args.embed_quant != "q8_0" or args.imatrix:
+                raise ExportError("Qwen3.5 (.asmbin v3) supports --quant q8_0 or q4_0 with a Q8_0 embedding "
+                                  "and no --imatrix")
+            export_model_v3(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype,
+                            quant=args.quant, q8_keep=[g for g in args.q8_keep.split(",") if g],
+                            q4_search=args.q4_search)
         else:
             export_model(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype,
                          quant=args.quant, embed_quant=args.embed_quant, q4_search=args.q4_search,

@@ -55,6 +55,7 @@ _start:
 .exit:
     mov eax,60
     syscall
+%include "crc32.inc"
 %include "tests/shared.inc"
 message: db 'PASS native NASM executable: real R610 ELF, wire XOR, Radix3, GMMU',10
 msg_len equ $-message

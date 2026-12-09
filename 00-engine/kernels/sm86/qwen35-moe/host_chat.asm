@@ -12,6 +12,8 @@ stats_max: db ' / ',0
 stats_linear: db ', DeltaNet layers = ',0
 stats_full: db ', KV layers = ',0
 stats_bytes: db ', cache bytes reserved = ',0
+stats_mtp: db ', mtp_acc = ',0
+stats_slash: db ' / ',0
 capacity_msg: db 'Context capacity reached',10,0
 section .data
 prefill_limit: dq 512
@@ -272,6 +274,17 @@ chat_loop:
     imul rdi,[nlinear]
     add rdi,r12
     call sys_print_u64
+    cmp byte [mtp_ready],0
+    je .stats_nl
+    lea rdi,[stats_mtp]
+    call sys_write_str
+    mov rdi,[mtp_draft_acc]
+    call sys_print_u64
+    lea rdi,[stats_slash]
+    call sys_write_str
+    mov rdi,[mtp_draft_rounds]
+    call sys_print_u64
+.stats_nl:
     lea rdi,[newline]
     call sys_write_str
     jmp .read

@@ -1,10 +1,10 @@
 ; ============================================================================
-; net/http_openai.inc - Pure x86-64 NASM HTTP/1.1 + CORS + OpenAI SSE Server
+; net/http_openai.inc - Pure x86-64 NASM HTTP/1.1 + OpenAI SSE Server
 ;
 ; Endpoints served directly from x86-64 Ring 0 on TCP port 8080:
-;   OPTIONS *                 -> 204 No Content (full CORS preflight)
+;   OPTIONS *                 -> 204 No Content
 ;   GET / or /index.html      -> 200 OK embedded dark-mode llm.asm Web Chat UI
-;   GET /health               -> 200 OK live RTX 3090 hardware & network JSON
+;   GET /health               -> 200 OK liveness JSON
 ;   GET /v1/models            -> 200 OK OpenAI model list JSON
 ;   POST /v1/chat/completions -> OpenAI Chat Completions (stream: true SSE
 ;                                token-by-token OR stream: false JSON)
@@ -215,7 +215,7 @@ json_escape_append:
 ; ----------------------------------------------------------------------------
 ; http_send_simple(rdi=tcb, rsi=status_line, rdx=content_type,
 ;                  rcx=body_ptr, r8d=body_len)
-; Sends HTTP/1.1 response with CORS headers + Content-Length + Connection: close.
+; Sends HTTP/1.1 response with Content-Length + Connection: close.
 ; ----------------------------------------------------------------------------
 http_send_simple:
     push rbx
@@ -238,8 +238,8 @@ http_send_simple:
     call http_buf_puts
     lea rsi,[k_http_crlf]
     call http_buf_puts
-    ; CORS + Connection: close + Content-Length
-    lea rsi,[k_http_cors_cl]
+    ; Connection: close + Content-Length
+    lea rsi,[k_http_close_cl]
     call http_buf_puts
     mov eax,r13d
     call http_buf_u64
@@ -637,7 +637,7 @@ http_parse_chat_json:
     push r15
 
     mov byte [http_req_stream],0
-    mov qword [http_req_max_tokens],256
+    mov qword [http_req_max_tokens],1024
     mov qword [http_req_msg_count],0
     lea rax,[http_msg_text_buf]
     mov [http_msg_text_cur],rax
@@ -718,9 +718,9 @@ http_parse_chat_json:
     jae .mt_lo
     mov eax,1
 .mt_lo:
-    cmp rax,2048
+    cmp rax,4096
     jbe .mt_hi
-    mov eax,2048
+    mov eax,4096
 .mt_hi:
     mov [http_req_max_tokens],rax
     call json_skip_value                ; skip any fractional suffix if present
@@ -987,11 +987,17 @@ http_sse_emit_bytes:
 
     lea rdi,[http_sse_buf]
     lea r14,[rdi+HTTP_SSE_BUF_CAP-4]
-    lea rsi,[k_sse_pre]
-    cmp dword [q35_hud_metrics+88],2
-    jne .sse_m_ok
-    lea rsi,[k_sse_pre_36]
-.sse_m_ok:
+    lea rsi,[k_sse_pre_a]
+    call http_buf_puts
+%ifdef QWEN35_ENGINE
+    mov rsi,[llm_info_cur+LLM_INFO_NAME_PTR]
+    test rsi,rsi
+    jnz .sse_mn
+%endif
+    lea rsi,[k_models_def]
+.sse_mn:
+    call http_buf_puts
+    lea rsi,[k_sse_pre_b]
     call http_buf_puts
     mov rsi,r12
     mov edx,r13d
@@ -1151,124 +1157,6 @@ http_buf_token_cb:
     ret
 
 ; ----------------------------------------------------------------------------
-; http_send_health(rdi=tcb) -> live hardware + network JSON
-; ----------------------------------------------------------------------------
-http_send_health:
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
-    mov rbx,rdi                         ; tcb
-
-    ; Sample live GA102 die temperature directly from BAR0 if GPU present
-    mov rcx,[gpu_bar0]
-    test rcx,rcx
-    jz .no_temp
-    mov eax,[rcx+0x00020460]
-    test eax,0x20000000
-    jz .no_temp
-    and eax,0x0001fff8
-    shr eax,8
-    mov [hud_temp_c],eax
-.no_temp:
-    ; Compute VRAM total / used MiB safely (handles GPU-less QEMU tests too)
-    mov r12,[m1_usable_fb]
-    shr r12,20                          ; total MiB
-    xor r13d,r13d                       ; used MiB
-    test r12,r12
-    jz .vram_ok
-    mov rax,[m2_vram_limit]
-    sub rax,[m2_vram_cur]
-    shr rax,20                          ; free MiB
-    mov r13,r12
-    sub r13,rax
-    jns .vram_ok
-    xor r13d,r13d
-.vram_ok:
-    lea rdi,[http_resp_buf]
-    lea r14,[rdi+HTTP_RESP_BUF_CAP-4]
-
-    lea rsi,[k_hlth_0]
-    call http_buf_puts
-    ; model name
-    mov eax,[q35_hud_metrics+88]
-    lea rsi,[k_hlth_m08]
-    cmp eax,1
-    je .hm35
-    cmp eax,2
-    jne .hm
-    lea rsi,[k_hlth_m36]
-    jmp .hm
-.hm35:
-    lea rsi,[k_hlth_m35]
-.hm:
-    call http_buf_puts
-    lea rsi,[k_hlth_gpu]
-    call http_buf_puts
-    ; temp_c
-    mov eax,[hud_temp_c]
-    call http_buf_u64
-    lea rsi,[k_hlth_ps]
-    call http_buf_puts
-    mov eax,[hud_pstate_num]
-    call http_buf_u64
-    lea rsi,[k_hlth_vu]
-    call http_buf_puts
-    mov rax,r13
-    call http_buf_u64
-    lea rsi,[k_hlth_vt]
-    call http_buf_puts
-    mov rax,r12
-    call http_buf_u64
-    lea rsi,[k_hlth_cu]
-    call http_buf_puts
-    mov rax,[q35_hud_metrics+0]
-    call http_buf_u64
-    lea rsi,[k_hlth_cm]
-    call http_buf_puts
-    mov rax,[q35_hud_metrics+8]
-    call http_buf_u64
-    lea rsi,[k_hlth_tps]
-    call http_buf_puts
-    mov rax,[q35_hud_metrics+16]
-    call http_buf_fixed1
-    lea rsi,[k_hlth_ip]
-    call http_buf_puts
-    push rdi
-    lea rdi,[net_fmt_buf]
-    mov esi,[net_ip]
-    call net_fmt_ip
-    pop rdi
-    lea rsi,[net_fmt_buf]
-    call http_buf_puts
-    lea rsi,[k_hlth_port]
-    call http_buf_puts
-    mov rax,[net_rx_pkts]
-    call http_buf_u64
-    lea rsi,[k_hlth_tx]
-    call http_buf_puts
-    mov rax,[net_tx_pkts]
-    call http_buf_u64
-    lea rsi,[k_hlth_end]
-    call http_buf_puts
-
-    lea rcx,[http_resp_buf]
-    mov r8,rdi
-    sub r8,rcx
-    mov rdi,rbx
-    lea rsi,[k_http_200]
-    lea rdx,[k_ct_json]
-    call http_send_simple
-
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-
-; ----------------------------------------------------------------------------
 ; http_log_chat_done(edi=client_ip_nbo, rsi=comp_toks, rdx=tps10)
 ; Prints compact colored LAN request line in left chat pane & COM1 without
 ; breaking the interactive You> prompt!
@@ -1312,7 +1200,11 @@ http_log_chat_done:
     ; Re-display interactive You> prompt if TUI chat is active
     cmp byte [tui_active],0
     je .rest_fg
+%ifdef QWEN35_ENGINE
+    mov edi,[os_theme+TH_YOU_FG]
+%else
     mov edi,0x004ade80                  ; lime green You>
+%endif
     call ui_set_fg
     say k_ui_you
 .rest_fg:
@@ -1409,23 +1301,27 @@ http_handle_chat:
     ; Emit final finish_reason chunk + data: [DONE]\n\n
     cmp byte [rbx+TCB_STATE],TCP_CLOSED
     je .log_chat
-    cmp dword [q35_hud_metrics+88],2
-    je .sse_fin_36
-    lea rsi,[k_sse_done_stop]
-    mov edx,K_SSE_DONE_STOP_LEN
+    lea rdi,[http_sse_buf]
+    lea r14,[rdi+HTTP_SSE_BUF_CAP-4]
+    lea rsi,[k_sse_done_a]
+    call http_buf_puts
+%ifdef QWEN35_ENGINE
+    mov rsi,[llm_info_cur+LLM_INFO_NAME_PTR]
+    test rsi,rsi
+    jnz .sd_mn
+%endif
+    lea rsi,[k_models_def]
+.sd_mn:
+    call http_buf_puts
+    lea rsi,[k_sse_done_stop_b]
     cmp qword [http_gen_stats+HSTAT_FINISH],1
-    jne .send_fin_sse
-    lea rsi,[k_sse_done_len]
-    mov edx,K_SSE_DONE_LEN_LEN
-    jmp .send_fin_sse
-.sse_fin_36:
-    lea rsi,[k_sse_done_stop_36]
-    mov edx,K_SSE_DONE_STOP_36_LEN
-    cmp qword [http_gen_stats+HSTAT_FINISH],1
-    jne .send_fin_sse
-    lea rsi,[k_sse_done_len_36]
-    mov edx,K_SSE_DONE_LEN_36_LEN
-.send_fin_sse:
+    jne .sd_b
+    lea rsi,[k_sse_done_len_b]
+.sd_b:
+    call http_buf_puts
+    lea rsi,[http_sse_buf]
+    mov rdx,rdi
+    sub rdx,rsi
     mov rdi,rbx
     call tcp_send
     jmp .log_chat
@@ -1442,11 +1338,17 @@ http_handle_chat:
     ; Build OpenAI chat.completion JSON in http_resp_buf
     lea rdi,[http_resp_buf]
     lea r14,[rdi+HTTP_RESP_BUF_CAP-4]
-    lea rsi,[k_cmpl_0]
-    cmp dword [q35_hud_metrics+88],2
-    jne .cmpl_m_ok
-    lea rsi,[k_cmpl_0_36]
-.cmpl_m_ok:
+    lea rsi,[k_cmpl_0a]
+    call http_buf_puts
+%ifdef QWEN35_ENGINE
+    mov rsi,[llm_info_cur+LLM_INFO_NAME_PTR]
+    test rsi,rsi
+    jnz .cm_mn
+%endif
+    lea rsi,[k_models_def]
+.cm_mn:
+    call http_buf_puts
+    lea rsi,[k_cmpl_0b]
     call http_buf_puts
     lea rsi,[http_gen_buf]
     mov edx,[http_gen_len]
@@ -1500,6 +1402,93 @@ http_handle_chat:
     ret
 
 ; ----------------------------------------------------------------------------
+%define HTTP_SEEN_HOST   1
+%define HTTP_SEEN_LENGTH 2
+%define HTTP_SEEN_AUTH   4
+%define HTTP_AUTHORIZED  8
+%define HTTP_EXPECT      16
+%define HTTP_SEEN_CT     32
+%define HTTP_CT_JSON     64
+
+%ifdef QWEN35_ENGINE
+; edi = caller supplied a system message. Return the HTTP tool permission.
+http_tools_allowed:
+    xor eax,eax
+    test edi,edi
+    jnz .done
+    cmp byte [agent_http_tools],1
+    jne .done
+    movzx eax,byte [agent_tools_on]
+.done:
+    ret
+%endif
+
+; Generate two independent hardware-random words once during NIC startup.
+; Keep protected routes closed if CPUID or either RDRAND retry loop fails.
+http_init_token:
+    cmp byte [http_token],0             ; network reinitialization in the same boot
+    jne .ready
+    push rbx
+    lea rdi,[http_token]
+    mov eax,1
+    cpuid
+    bt ecx,30
+    jnc .unavailable
+    lea rsi,[k_hex_digits]
+    mov r8d,2
+.word:
+    mov ecx,10
+.retry:
+    rdrand rax
+    jc .encode
+    pause
+    loop .retry
+    jmp .unavailable
+.encode:
+    mov ecx,16
+.nibble:
+    rol rax,4
+    mov edx,eax
+    and edx,15
+    mov dl,[rsi+rdx]
+    mov [rdi],dl
+    inc rdi
+    loop .nibble
+    dec r8d
+    jnz .word
+    mov byte [rdi],0
+    pop rbx
+    ret
+.unavailable:
+    mov byte [http_token],0
+    pop rbx
+.ready:
+    ret
+
+; Consume a space-terminated request-line word before r15.
+http_request_word:
+    mov rdx,rdi
+.scan:
+    cmp rdi,r15
+    jae .bad
+    mov al,[rdi]
+    inc rdi
+    cmp al,' '
+    je .end
+    jb .bad
+    cmp al,126
+    ja .bad
+    jmp .scan
+.end:
+    lea rax,[rdi-1]
+    sub rax,rdx
+    jz .bad
+    clc
+    ret
+.bad:
+    stc
+    ret
+
 ; http_try_handle(rdi=tcb) -> eax = 1 handled (response sent + closed) / 0 wait
 ; ----------------------------------------------------------------------------
 http_try_handle:
@@ -1509,193 +1498,270 @@ http_try_handle:
     push r13
     push r14
     push r15
-    sub rsp,48
-    ; [rsp+0]  = method_ptr
-    ; [rsp+8]  = method_len (u64)
-    ; [rsp+16] = path_ptr
-    ; [rsp+24] = path_len (u64)
-    ; [rsp+32] = content_len (u64)
-    ; [rsp+40] = hdr_end_off (u64)
-
-    mov rbx,rdi                         ; tcb
-    mov r12,[rbx+TCB_RX_PTR]            ; rx_buf
-    mov r13d,[rbx+TCB_RX_LEN]           ; rx_len
+    sub rsp,80
+    ; Method and path slices, body length, header end offset, formatted Host.
+    mov rbx,rdi
+    mov r12,[rbx+TCB_RX_PTR]
+    mov r13d,[rbx+TCB_RX_LEN]
+    cmp r13d,TCP_RX_BUF_CAP
+    ja .too_large
     cmp r13d,4
     jb .wait
-
-    ; 1. Find "\r\n\r\n" header terminator
-    xor ecx,ecx
-    lea r8d,[r13d-3]
+    lea r15,[r12+r13-4]
+    mov rdi,r12
 .find_end:
-    cmp ecx,r8d
-    jae .no_hdr_end
-    cmp dword [r12+rcx],0x0a0d0a0d      ; "\r\n\r\n"
+    cmp dword [rdi],0x0a0d0a0d
     je .found_hdr
-    inc ecx
-    jmp .find_end
-
-.no_hdr_end:
+    inc rdi
+    cmp rdi,r15
+    jbe .find_end
     cmp r13d,16384
     jb .wait
-    ; Oversized headers -> 400 Bad Request
-    or byte [rbx+TCB_FLAGS],TCB_F_HTTP_DONE
-    mov rdi,rbx
-    lea rsi,[k_http_400]
-    lea rdx,[k_ct_json]
-    lea rcx,[k_err_badreq]
-    mov r8d,K_ERR_BADREQ_LEN
-    call http_send_simple
-    mov rdi,rbx
-    call tcp_flush_and_close
-    mov eax,1
-    jmp .out
+    jmp .bad_req
 
 .found_hdr:
-    lea eax,[ecx+4]
-    mov [rsp+40],rax                    ; hdr_end_off
-    mov qword [rsp+32],0                ; content_len = 0
+    lea r15,[rdi+2]                     ; first byte of terminating empty line
+    lea rax,[rdi+4]
+    sub rax,r12
+    cmp eax,16384
+    ja .bad_req
+    mov [rsp+40],rax
+    mov qword [rsp+32],0
+    xor ebp,ebp                         ; HTTP_SEEN_* flags
 
-    ; 2. Scan headers for Content-Length: and Expect: 100-continue
-    xor r14d,r14d                       ; line offset = 0
-    mov r15d,ecx                        ; hdr_bytes (up to \r\n\r\n)
-.hdr_line:
-    cmp r14d,r15d
-    jae .hdr_done
-    ; Check "content-length:" (15 bytes)
-    lea eax,[r14d+15]
-    cmp eax,r15d
-    ja .chk_expect
-    lea rdi,[r12+r14]
-    lea rsi,[k_hdr_cl]
-    mov ecx,15
+    mov [rsp],r12
+    mov rdi,r12
+    call http_request_word
+    jc .bad_req
+    mov [rsp+8],rax
+    mov [rsp+16],rdi
+    call http_request_word
+    jc .bad_req
+    mov [rsp+24],rax
+    ; Ignore query parameters for routing.
+    mov rdx,[rsp+16]
+    xor ecx,ecx
+.query:
+    cmp rcx,rax
+    jae .version
+    cmp byte [rdx+rcx],'?'
+    je .end_path
+    inc ecx
+    jmp .query
+.end_path:
+    mov [rsp+24],rcx
+.version:
+    lea r14,[rdi+10]
+    cmp r14,r15
+    ja .bad_req
+    mov rax,'HTTP/1.1'
+    cmp [rdi],rax
+    jne .bad_req
+    cmp word [rdi+8],0x0a0d
+    jne .bad_req
+
+    lea rdi,[rsp+48]
+    mov esi,[net_ip]
+    call net_fmt_ip
+    mov dword [rax],':808'
+    mov word [rax+4],'0'
+
+.header:
+    cmp r14,r15
+    je .headers_done
+    mov r8,r14                          ; field name
+.name:
+    cmp r14,r15
+    jae .bad_req
+    mov al,[r14]
+    inc r14
+    cmp al,':'
+    je .value
+    ; HTTP field-name is a nonempty ASCII token.
+    cmp al,33
+    jb .bad_req
+    cmp al,126
+    ja .bad_req
+    lea rsi,[k_hdr_separators]
+    movzx edx,al
+    bt dword [rsi],edx
+    jc .bad_req
+    jmp .name
+.value:
+    mov rcx,r14
+    sub rcx,r8                          ; length including colon
+    cmp ecx,1
+    je .bad_req
+    mov r10,r14
+.scan_value:
+    cmp r14,r15
+    jae .bad_req
+    mov al,[r14]
+    inc r14
+    cmp al,13
+    je .cr
+    cmp al,9
+    je .scan_value
+    cmp al,32
+    jb .bad_req
+    cmp al,127
+    jne .scan_value
+    jmp .bad_req
+.cr:
+    lea r11,[r14-1]                     ; exclusive value end
+    cmp r14,r15
+    jae .bad_req
+    cmp byte [r14],10
+    jne .bad_req
+    inc r14
+.trim_left:
+    cmp r10,r11
+    jae .classify
+    cmp byte [r10],' '
+    je .skip_left
+    cmp byte [r10],9
+    jne .trim_right
+.skip_left:
+    inc r10
+    jmp .trim_left
+.trim_right:
+    cmp byte [r11-1],' '
+    je .skip_right
+    cmp byte [r11-1],9
+    jne .classify
+.skip_right:
+    dec r11
+    jmp .trim_right                     ; first non-OWS byte bounds this loop
+
+.classify:
+    mov rdi,r8
+%macro http_field 2
+    cmp ecx,%1_len
+    jne %%next
+    lea rsi,[%1]
     call http_istarts
     test eax,eax
-    jz .chk_expect
-    ; Parse decimal Content-Length
-    lea rdi,[r12+r14+15]
-    lea r8,[r12+r15]
-.cl_ws:
-    cmp rdi,r8
-    jae .hdr_nxt
-    cmp byte [rdi],' '
-    je .cl_wsa
-    cmp byte [rdi],9
-    je .cl_wsa
-    jmp .cl_num
-.cl_wsa:
-    inc rdi
-    jmp .cl_ws
-.cl_num:
+    jnz %2
+%%next:
+%endmacro
+    http_field k_hdr_host,.host
+    http_field k_hdr_cl,.length
+    http_field k_hdr_ct,.content_type
+    http_field k_hdr_auth,.auth
+    http_field k_hdr_transfer,.bad_req
+    http_field k_hdr_expect,.expect
+    jmp .header
+
+.host:
+    test ebp,HTTP_SEEN_HOST
+    jnz .bad_req
+    or ebp,HTTP_SEEN_HOST
+    mov rdi,r10
+    mov rsi,r11
+    sub rsi,r10
+    lea rdx,[rsp+48]
+    call http_slice_eq
+    test eax,eax
+    jz .bad_req
+    jmp .header
+.length:
+    test ebp,HTTP_SEEN_LENGTH
+    jnz .bad_req
+    or ebp,HTTP_SEEN_LENGTH
+    cmp r10,r11
+    je .bad_req
+    mov ecx,TCP_RX_BUF_CAP
+    sub ecx,[rsp+40]                    ; exact space after the final CRLF
     xor eax,eax
-.cl_dig:
-    cmp rdi,r8
-    jae .cl_st
-    movzx edx,byte [rdi]
+.digit:
+    movzx edx,byte [r10]
     sub edx,'0'
     cmp edx,9
-    ja .cl_st
-    imul rax,10
-    add rax,rdx
-    inc rdi
-    jmp .cl_dig
-.cl_st:
+    ja .bad_req
+    imul eax,10                         ; previous value <= TCP_RX_BUF_CAP
+    add eax,edx
+    cmp eax,ecx
+    ja .too_large
+    inc r10
+    cmp r10,r11
+    jb .digit
     mov [rsp+32],rax
-    jmp .hdr_nxt
-
-.chk_expect:
-    ; Check "expect:" (7 bytes) for 100-continue
-    test byte [rbx+TCB_FLAGS],TCB_F_CONT_SENT
-    jnz .hdr_nxt
-    lea eax,[r14d+7]
-    cmp eax,r15d
-    ja .hdr_nxt
-    lea rdi,[r12+r14]
-    lea rsi,[k_hdr_expect]
+    jmp .header
+.content_type:
+    test ebp,HTTP_SEEN_CT
+    jnz .bad_req
+    or ebp,HTTP_SEEN_CT
+    mov rax,r11
+    sub rax,r10
+    cmp rax,16
+    jb .header
+    mov rdi,r10
+    lea rsi,[k_ct_json]
+    mov ecx,16
+    call http_istarts
+    test eax,eax
+    jz .header
+    mov rax,r11
+    sub rax,r10
+    cmp rax,16
+    je .ct_ok
+    mov al,[r10+16]
+    cmp al,';'
+    je .ct_ok
+    cmp al,' '
+    je .ct_ok
+    cmp al,9
+    jne .header
+.ct_ok:
+    or ebp,HTTP_CT_JSON
+    jmp .header
+.auth:
+    test ebp,HTTP_SEEN_AUTH
+    jnz .bad_req
+    or ebp,HTTP_SEEN_AUTH
+    sub r11,r10
+    cmp r11,39
+    jne .header
+    mov rdi,r10
+    lea rsi,[k_bearer]
     mov ecx,7
     call http_istarts
     test eax,eax
-    jz .hdr_nxt
-    or byte [rbx+TCB_FLAGS],TCB_F_CONT_SENT
-    mov rdi,rbx
-    lea rsi,[k_http_100]
-    mov edx,K_HTTP_100_LEN
-    call tcp_send
-
-.hdr_nxt:
-    ; Advance to next '\n'
-    cmp r14d,r15d
-    jae .hdr_done
-    cmp byte [r12+r14],10
-    je .hdr_nl
-    inc r14d
-    jmp .hdr_nxt
-.hdr_nl:
-    inc r14d
-    jmp .hdr_line
-
-.hdr_done:
-    ; Verify Content-Length fits in RX buffer and full body has arrived!
-    mov rax,[rsp+40]
-    add rax,[rsp+32]                    ; needed_len = hdr_end + content_len
-    cmp rax,TCP_RX_BUF_CAP - 1
-    jbe .len_fits
-    or byte [rbx+TCB_FLAGS],TCB_F_HTTP_DONE
-    mov rdi,rbx
-    lea rsi,[k_http_413]
-    lea rdx,[k_ct_json]
-    lea rcx,[k_err_large]
-    mov r8d,K_ERR_LARGE_LEN
-    call http_send_simple
-    mov rdi,rbx
-    call tcp_flush_and_close
-    mov eax,1
-    jmp .out
-
-.len_fits:
-    cmp r13,rax
-    jb .wait                            ; wait for remaining body TCP segments!
-
-    ; Full HTTP request received! NUL-terminate body and parse request line.
-    mov byte [r12+rax],0
-    or byte [rbx+TCB_FLAGS],TCB_F_HTTP_DONE
-    inc qword [http_req_count]
-
-    ; Parse Method (up to first ' ')
-    mov [rsp+0],r12
-    xor ecx,ecx
-.m_lp:
-    cmp ecx,r15d
-    jae .bad_req
-    cmp byte [r12+rcx],' '
-    je .m_end
-    inc ecx
-    jmp .m_lp
-.m_end:
-    mov [rsp+8],rcx
-    inc ecx
-    ; Parse Path (up to ' ', '?', or '\r')
-    lea rax,[r12+rcx]
-    mov [rsp+16],rax
+    jz .header
+    cmp byte [http_token],0
+    je .header                          ; no hardware entropy
+    lea rsi,[http_token]
     xor edx,edx
-.p_lp:
-    cmp ecx,r15d
-    jae .p_end
-    mov al,[r12+rcx]
-    cmp al,' '
-    je .p_end
-    cmp al,'?'
-    je .p_end
-    cmp al,13
-    je .p_end
-    cmp al,10
-    je .p_end
+    xor ecx,ecx
+.compare_token:
+    mov al,[r10+rcx+7]
+    xor al,[rsi+rcx]
+    or dl,al
     inc ecx
-    inc edx
-    jmp .p_lp
-.p_end:
-    mov [rsp+24],rdx
+    cmp ecx,32
+    jb .compare_token
+    test dl,dl
+    jnz .header
+    or ebp,HTTP_AUTHORIZED
+    jmp .header
+.expect:
+    mov rdi,r10
+    mov rax,r11
+    sub rax,r10
+    cmp eax,12
+    jne .bad_req
+    lea rsi,[k_expect_100]
+    mov ecx,12
+    call http_istarts
+    test eax,eax
+    jz .bad_req
+    or ebp,HTTP_EXPECT
+    jmp .header
 
-    ; --- Route 1: OPTIONS * (CORS Preflight) ---
+.headers_done:
+    test ebp,HTTP_SEEN_HOST
+    jz .bad_req
+    ; OPTIONS has no cross-origin permissions.
     mov rdi,[rsp+0]
     mov esi,[rsp+8]
     lea rdx,[k_m_options]
@@ -1724,29 +1790,94 @@ http_try_handle:
     test eax,eax
     jz .chk_models
     mov rdi,rbx
-    call http_send_health
+    lea rsi,[k_http_200]
+    lea rdx,[k_ct_json]
+    lea rcx,[k_health]
+    mov r8d,K_HEALTH_LEN
+    call http_send_simple
     jmp .finish_conn
 
 .chk_models:
-    ; GET /v1/models
+    ; GET /v1/models (dynamic GGUF model name when available!)
     mov rdi,[rsp+16]
     mov esi,[rsp+24]
     lea rdx,[k_p_models]
     call http_slice_eq
     test eax,eax
-    jz .chk_root
+    jz .chk_apps
+    test ebp,HTTP_AUTHORIZED
+    jz .unauthorized
+%ifdef QWEN35_ENGINE
+    lea rdi,[http_resp_buf]
+    lea r14,[rdi+512]
+    lea rsi,[k_models_0]
+    call http_buf_puts
+    mov rsi,[llm_info_cur+LLM_INFO_NAME_PTR]
+    test rsi,rsi
+    jnz .mod_nm
+    lea rsi,[k_models_def]
+.mod_nm:
+    call http_buf_puts
+    lea rsi,[k_models_1]
+    call http_buf_puts
+    lea rcx,[http_resp_buf]
+    mov r8,rdi
+    sub r8,rcx
+    mov rdi,rbx
+    lea rsi,[k_http_200]
+    lea rdx,[k_ct_json]
+    call http_send_simple
+%else
     mov rdi,rbx
     lea rsi,[k_http_200]
     lea rdx,[k_ct_json]
     lea rcx,[k_models_json]
     mov r8d,K_MODELS_JSON_LEN
-    cmp dword [q35_hud_metrics+88],2
-    jne .models_go
-    lea rcx,[k_models_json_36]
-    mov r8d,K_MODELS_JSON_36_LEN
-.models_go:
+    call http_send_simple
+%endif
+    jmp .finish_conn
+
+.chk_apps:
+%ifdef QWEN35_ENGINE
+    mov rdi,[rsp+16]
+    mov esi,[rsp+24]
+    lea rdx,[k_p_preview]
+    call http_slice_eq
+    test eax,eax
+    jz .app_name
+    test ebp,HTTP_AUTHORIZED
+    jz .unauthorized
+    lea rcx,[web_ui_ram_buf]
+    mov r8d,[web_ui_ram_len]
+    jmp .sandbox_page
+.app_name:
+    ; GET /apps/<name> -> serve lang="web" HTML/JS app directly from RAM-FS!
+    cmp qword [rsp+24],7
+    jb .chk_root
+    mov rdi,[rsp+16]
+    lea rsi,[k_p_apps_pre]
+    mov ecx,6
+    call http_istarts
+    test eax,eax
+    jz .chk_root
+    test ebp,HTTP_AUTHORIZED
+    jz .unauthorized
+    mov rdi,[rsp+16]
+    add rdi,6
+    mov esi,[rsp+24]
+    sub esi,6
+    call app_fs_find_web
+    test rax,rax
+    jz .not_found
+    mov rcx,rax
+    mov r8d,edx
+.sandbox_page:
+    mov rdi,rbx
+    lea rsi,[k_http_200]
+    lea rdx,[k_ct_sandbox]
     call http_send_simple
     jmp .finish_conn
+%endif
 
 .chk_root:
     ; GET / or GET /index.html
@@ -1788,18 +1919,55 @@ http_try_handle:
     jz .not_found
 
     mov rdi,rbx
+    test ebp,HTTP_AUTHORIZED
+    jz .unauthorized
+    test ebp,HTTP_CT_JSON
+    jz .unsupported_media
+    test ebp,HTTP_SEEN_LENGTH
+    jz .bad_req
+    mov rax,[rsp+40]
+    add rax,[rsp+32]
+    cmp r13,rax
+    jae .body_ready
+    test ebp,HTTP_EXPECT
+    jz .wait
+    test byte [rbx+TCB_FLAGS],TCB_F_CONT_SENT
+    jnz .wait
+    or byte [rbx+TCB_FLAGS],TCB_F_CONT_SENT
+    lea rsi,[k_http_100]
+    mov edx,K_HTTP_100_LEN
+    call tcp_send
+    jmp .wait
+.body_ready:
+    or byte [rbx+TCB_FLAGS],TCB_F_HTTP_DONE
     mov rsi,r12
     add rsi,[rsp+40]                    ; body_ptr
     mov edx,[rsp+32]                    ; body_len
     call http_handle_chat
     jmp .finish_conn
 
+.too_large:
+    lea rsi,[k_http_413]
+    lea rcx,[k_err_large]
+    mov r8d,K_ERR_LARGE_LEN
+    jmp .error
+.unsupported_media:
+    lea rsi,[k_http_415]
+    lea rcx,[k_err_ct]
+    mov r8d,K_ERR_CT_LEN
+    jmp .error
+.unauthorized:
+    lea rsi,[k_http_401]
+    lea rcx,[k_err_auth]
+    mov r8d,K_ERR_AUTH_LEN
+    jmp .error
 .bad_req:
-    mov rdi,rbx
     lea rsi,[k_http_400]
-    lea rdx,[k_ct_json]
     lea rcx,[k_err_badreq]
     mov r8d,K_ERR_BADREQ_LEN
+.error:
+    mov rdi,rbx
+    lea rdx,[k_ct_json]
     call http_send_simple
     jmp .finish_conn
 
@@ -1812,6 +1980,8 @@ http_try_handle:
     call http_send_simple
 
 .finish_conn:
+    or byte [rbx+TCB_FLAGS],TCB_F_HTTP_DONE
+    inc qword [http_req_count]
     mov rdi,rbx
     call tcp_flush_and_close
     mov eax,1
@@ -1820,7 +1990,7 @@ http_try_handle:
 .wait:
     xor eax,eax
 .out:
-    add rsp,48
+    add rsp,80
     pop r15
     pop r14
     pop r13

@@ -52,6 +52,41 @@ extern quantize_x_q8_0
 extern gqa_attn_range
 %endif
 
+; TP_CHUNKS (rbx = n_threads, tp_M set): tp_chunk = ceil(M / (4 n)) (a
+; multiple of 4 rows with FAST_Q8=0: 4-row kernels), tp_next = 0.
+; Clobbers rax, rcx, rdx.
+%macro TP_CHUNKS 0
+    mov     rax, [rel tp_M]
+    lea     rcx, [rbx*4]
+    add     rax, rcx
+    dec     rax
+    xor     edx, edx
+    div     rcx
+    ; matmul jobs (tp_K = K > 0): at most TP_CHUNK_BYTES of weights per chunk,
+    ; so a chunk stays in L2 while the batched kernel walks its token tiles
+    mov     rcx, [rel tp_K]
+    test    rcx, rcx
+    jle     %%nocap
+    push    rax
+    mov     eax, TP_CHUNK_BYTES
+    xor     edx, edx
+    div     rcx                         ; rows of K bytes in TP_CHUNK_BYTES
+    mov     rcx, rax
+    pop     rax
+    cmp     rax, rcx
+    cmova   rax, rcx
+%%nocap:
+%if FAST_Q8 == 0
+    add     rax, 3
+    and     rax, -4
+%endif
+    mov     ecx, 1
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    mov     [rel tp_chunk], rax
+    mov     qword [rel tp_next], 0
+%endmacro
+
 section .text
 
 global tp_init
@@ -221,58 +256,32 @@ tp_init:
     cmp     dword [rel tp_stop], 0
     jne     .worker_exit
     mov     r13d, eax                   ; latch new generation
+    ; "started" mark next to the done slot: the main thread then tells a
+    ; worker that is just slower (long prefill matmuls) from one that is not
+    ; running at all (oversubscribed CPU), see tp_matmul_q8_0.yield_tid
+    lea     rax, [rel tp_done_arr]
+    mov     rcx, r12
+    shl     rcx, 6
+    mov     [rax + rcx + 4], r13d
 
-    ; Deterministic balanced row/head slice [r0, r1) for tid = r12
+    ; Dynamic chunks [r0, r1) of 0 .. tp_M - 1 from the shared tp_next
+    ; counter: a thread that is slowed down (an SMT sibling busy, another
+    ; process, an interrupt) takes fewer chunks instead of holding up all
+    ; others at the barrier. Rows / items are independent, so the result does
+    ; not depend on which thread computes which chunk.
+.grab:
+    mov     r14, [rel tp_chunk]
+    lock xadd [rel tp_next], r14        ; r0
     mov     rcx, [rel tp_M]
-    mov     r8, [rel tp_n_threads]
-%if FAST_Q8
-    ; Ceiling-balanced partitioning: r0 = (tid*M + N - 1) / N, r1 = ((tid+1)*M + N - 1) / N
-    ; Guarantees tid=0 always gets work first and 1-row/1-head balance across 1..64T.
-    lea     r9, [r8 - 1]                ; N - 1
-    mov     rax, rcx
-    imul    rax, r12
-    add     rax, r9
-    xor     edx, edx
-    div     r8
-    mov     r14, rax                    ; r0
-
-    lea     rax, [r12 + 1]
-    cmp     rax, r8
-    je      .last_slice
-    imul    rax, rcx
-    add     rax, r9
-    xor     edx, edx
-    div     r8
-    mov     r15, rax                    ; r1
-    jmp     .run_slice
-%else
-    mov     r9, rcx
-    shr     r9, 2                       ; blocks4 = M / 4
-
-    mov     rax, r9
-    imul    rax, r12
-    xor     edx, edx
-    div     r8
-    shl     rax, 2
-    mov     r14, rax                    ; r0
-
-    lea     rax, [r12 + 1]
-    cmp     rax, r8
-    je      .last_slice
-    imul    rax, r9
-    xor     edx, edx
-    div     r8
-    shl     rax, 2
-    mov     r15, rax                    ; r1
-    jmp     .run_slice
-%endif
-.last_slice:
-    mov     r15, rcx                    ; r1 = M
+    cmp     r14, rcx
+    jae     .job_done
+    mov     r15, r14
+    add     r15, [rel tp_chunk]
+    cmp     r15, rcx
+    jbe     .run_slice
+    mov     r15, rcx                    ; r1 = min(r0 + chunk, M)
 
 .run_slice:
-    cmp     r15, r14
-    jle     .job_done
-
     mov     rdi, [rel tp_W]
     mov     rsi, [rel tp_x]
     mov     rdx, [rel tp_out]
@@ -284,12 +293,13 @@ tp_init:
     mov     r8,  r14                    ; r0
     mov     r9,  r15                    ; r1
     call    matmul_q8_0_range_any
-    jmp     .job_done
+    jmp     .grab
 %if FAST_Q8
 .run_attn:
     mov     rcx, r14                    ; h0
     mov     r8,  r15                    ; h1
     call    gqa_attn_range
+    jmp     .grab
 %endif
 
 .job_done:
@@ -363,6 +373,7 @@ tp_matmul_q8_0:
     mov     [rel tp_out], rdx
     mov     [rel tp_M], rcx
     mov     [rel tp_K], r8
+    TP_CHUNKS
 
     ; Release barrier: atomically increment generation and capture new gen in r12d
     mov     r12d, 1
@@ -381,19 +392,16 @@ tp_matmul_q8_0:
     syscall
 
 .run_main_slice:
-    mov     rax, [rel tp_M]
-%if FAST_Q8
-    lea     rax, [rax + rbx - 1]
-    xor     edx, edx
-    div     rbx                         ; r1 for tid = 0: ceil(M / N)
-%else
-    shr     rax, 2                      ; blocks4
-    xor     edx, edx
-    div     rbx
-    shl     rax, 2                      ; r1 for tid = 0
-%endif
-    test    rax, rax
-    jz      .wait_workers
+    ; the main thread takes chunks like the workers (tid 0)
+    mov     r8, [rel tp_chunk]
+    lock xadd [rel tp_next], r8         ; r0
+    mov     r9, [rel tp_M]
+    cmp     r8, r9
+    jae     .wait_workers
+    lea     rax, [r8 + 0]
+    add     rax, [rel tp_chunk]
+    cmp     rax, r9
+    cmovb   r9, rax                     ; r1 = min(r0 + chunk, M)
 
     mov     rdi, [rel tp_W]
     mov     rsi, [rel tp_x]
@@ -403,15 +411,14 @@ tp_matmul_q8_0:
     test    rcx, rcx
     jz      .main_attn
 %endif
-    xor     r8d, r8d                    ; r0 = 0
-    mov     r9,  rax                    ; r1
     call    matmul_q8_0_range_any
-    jmp     .wait_workers
+    jmp     .run_main_slice
 %if FAST_Q8
 .main_attn:
-    xor     ecx, ecx                    ; h0 = 0
-    mov     r8,  rax                    ; h1
+    mov     rcx, r8                     ; h0
+    mov     r8,  r9                     ; h1
     call    gqa_attn_range
+    jmp     .run_main_slice
 %endif
 
 .wait_workers:
@@ -433,8 +440,21 @@ tp_matmul_q8_0:
     dec     r9d
     jmp     .spin_tid
 .yield_tid:
+    ; Only a worker that has not even started this job counts toward the
+    ; contention latch (it was not scheduled: more runnable threads than
+    ; CPUs). One that is running but not done yet is plain imbalance, common
+    ; with millisecond-long batched-prefill matmuls; latching on it put every
+    ; worker to sleep on the futex between all later jobs.
+    ; tp_yields counts consecutive jobs with such a worker (once per job,
+    ; reset by a job without one): an occasional preemption on a busy
+    ; desktop is not oversubscription, a run of CONTEND_LATCH_YIELDS is.
+    cmp     dword [rdi + rdx + 4], r12d
+    je      .do_yield
     cmp     dword [rel tp_worker_spin], SPIN_LIMIT_CONTEND
     je      .do_yield
+    cmp     dword [rel tp_job_late], 0
+    jne     .do_yield
+    mov     dword [rel tp_job_late], 1
     inc     dword [rel tp_yields]
     cmp     dword [rel tp_yields], CONTEND_LATCH_YIELDS
     jb      .do_yield
@@ -450,6 +470,11 @@ tp_matmul_q8_0:
     jmp     .wait_tid
 
 .all_done:
+    cmp     dword [rel tp_job_late], 0
+    jne     .late_job
+    mov     dword [rel tp_yields], 0    ; a clean job ends the run
+.late_job:
+    mov     dword [rel tp_job_late], 0
     lfence
     add     rsp, 8
     pop     r12
@@ -483,6 +508,7 @@ tp_gqa_attn:
     mov     [rel tp_out], rdx
     mov     [rel tp_M], rcx
     mov     qword [rel tp_K], 0         ; K == 0 -> gqa_attn_range job
+    TP_CHUNKS
 
     mov     r12d, 1
     lock xadd dword [rel tp_gen], r12d
@@ -918,6 +944,7 @@ tp_stop:        resd 1
 tp_worker_spin: resd 1
 tp_wait_spin:   resd 1
 tp_yields:      resd 1
+tp_job_late:    resd 1                  ; this job had a worker that had not started
 tp_n_threads:   resq 1
 tp_W:         resq 1
 tp_x:         resq 1
@@ -927,6 +954,10 @@ tp_K:         resq 1
 
 alignb 64
 tp_waiters:   resd 1
+alignb 64
+tp_next:      resq 1                    ; next unclaimed row / item (own cache line)
+alignb 64
+tp_chunk:     resq 1
 resb 60
 
 alignb 64

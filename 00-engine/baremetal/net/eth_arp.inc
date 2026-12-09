@@ -665,10 +665,6 @@ net_print_status:
 .is_up:
     say k_net_st0
     mov rdi,[net_name_ptr]
-    test rdi,rdi
-    jnz .nm
-    lea rdi,[k_nic_82540em]
-.nm:
     call puts
     say k_net_st_mac
     lea rdi,[net_fmt_buf]
@@ -707,6 +703,15 @@ net_print_status:
     call puts
     call nl
 
+    cmp byte [http_token],0
+    je .no_token
+    say k_net_token
+    say http_token
+    jmp .token_end
+.no_token:
+    say k_net_no_token
+.token_end:
+    call nl
     say k_net_st_rx
     mov rax,[net_rx_pkts]
     call print_dec
@@ -735,6 +740,8 @@ net_stack_init:
     mov word [net_ip_id],1
     mov qword [net_pm_ticks],0
     mov qword [http_req_count],0
+    mov qword [net_rx_pkts],0
+    mov qword [net_tx_pkts],0
 
     ; Calibrate pure-RDTSC ms clock (zero VMEXITs in polling loops!)
     call net_calibrate_tsc
@@ -748,6 +755,8 @@ net_stack_init:
     ret
 
 .nic_ok:
+    call http_init_token
+
     ; Zero ARP table
     lea rdi,[net_arp_table]
     xor eax,eax

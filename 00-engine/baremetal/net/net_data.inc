@@ -3,8 +3,8 @@
 ; ============================================================================
 
 k_eth_bcast:     db 0xff,0xff,0xff,0xff,0xff,0xff
-k_net_no_nic:    db `NET: no supported NIC detected (offline mode)\r\n`,0
-k_net_dhcp_start: db `NET: Intel e1000 online, running DHCPv4...\r\n`,0
+k_net_no_nic:    db `NET: no supported NIC initialized (offline mode)\r\n`,0
+k_net_dhcp_start: db `NET: running DHCPv4...\r\n`,0
 k_net_offline:   db `NET: OFFLINE (no NIC)\r\n`,0
 k_net_st0:       db `NET: [`,0
 k_net_st_mac:    db `] MAC=`,0
@@ -34,8 +34,25 @@ k_lan_log2:      db ` tok @ `,0
 k_lan_log3:      db ` tok/s`,0
 
 ; HTTP routing & header tokens
-k_hdr_cl:        db `content-length:`,0
-k_hdr_expect:    db `expect:`,0
+k_hdr_separators: dq 0xfc00930400000000, 0x2800000038000001 ; ()<>@,;: backslash quote /[]?={}
+k_hdr_host:      db "host:"
+k_hdr_host_len equ $ - k_hdr_host
+k_hdr_auth:      db "authorization:"
+k_hdr_auth_len equ $ - k_hdr_auth
+k_hdr_transfer:  db "transfer-encoding:"
+k_hdr_transfer_len equ $ - k_hdr_transfer
+k_bearer:        db "Bearer ",0
+k_expect_100:    db "100-continue",0
+k_hex_digits:    db "0123456789abcdef"
+k_net_token:     db "NET: Bearer ",0
+k_net_no_token:  db "NET: Hardware entropy unavailable; protected routes disabled",0
+k_p_preview:     db "/preview",0
+k_hdr_cl:        db `content-length:`
+k_hdr_cl_len equ $ - k_hdr_cl
+k_hdr_ct:        db `content-type:`
+k_hdr_ct_len equ $ - k_hdr_ct
+k_hdr_expect:    db `expect:`
+k_hdr_expect_len equ $ - k_hdr_expect
 k_m_get:         db `GET`,0
 k_m_post:        db `POST`,0
 k_m_options:     db `OPTIONS`,0
@@ -44,6 +61,7 @@ k_p_index:       db `/index.html`,0
 k_p_health:      db `/health`,0
 k_p_models:      db `/v1/models`,0
 k_p_chat:        db `/v1/chat/completions`,0
+k_p_apps_pre:    db `/apps/`,0
 
 ; JSON keys
 k_jk_stream:     db `stream`,0
@@ -61,27 +79,43 @@ k_http_100:      db `HTTP/1.1 100 Continue\r\n\r\n`
 K_HTTP_100_LEN   equ ($ - k_http_100)
 k_http_200:      db `HTTP/1.1 200 OK\r\n`,0
 k_http_400:      db `HTTP/1.1 400 Bad Request\r\n`,0
+k_http_401:      db `HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\n`,0
 k_http_404:      db `HTTP/1.1 404 Not Found\r\n`,0
 k_http_413:      db `HTTP/1.1 413 Payload Too Large\r\n`,0
+k_http_415:      db `HTTP/1.1 415 Unsupported Media Type\r\n`,0
 k_http_503:      db `HTTP/1.1 503 Service Unavailable\r\n`,0
 k_http_ct_hdr:   db `Content-Type: `,0
 k_ct_json:       db `application/json`,0
+k_ct_sandbox:    db `text/html; charset=utf-8\r\nContent-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'`,0
 k_ct_html:       db `text/html; charset=utf-8`,0
 k_http_crlf:     db `\r\n`,0
-k_http_cors_cl:  db `Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\nContent-Length: `,0
+%ifdef CORS_ALLOW_ANY
+k_http_close_cl: db `Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\nContent-Length: `,0
+%else
+k_http_close_cl: db `Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\nContent-Length: `,0
+%endif
 k_http_hdr_end:  db `\r\n\r\n`,0
 
+%ifdef CORS_ALLOW_ANY
 k_http_204_opts: db `HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`
+%else
+k_http_204_opts: db `HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`
+%endif
 K_HTTP_204_OPTS_LEN equ ($ - k_http_204_opts)
 
-k_http_sse_hdr:  db `HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\r\n`
+%ifdef CORS_ALLOW_ANY
+k_http_sse_hdr:  db `HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n`
+%else
+k_http_sse_hdr:  db `HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n`
+%endif
 K_HTTP_SSE_HDR_LEN equ ($ - k_http_sse_hdr)
 
-; Static JSON responses & fragments
-k_models_json:      db `{"object":"list","data":[{"id":"qwen3.5-35b-a3b","object":"model","created":1735689600,"owned_by":"llm.asm"}]}`
+; Static & dynamic JSON responses & fragments
+k_models_0:      db `{"object":"list","data":[{"id":"`,0
+k_models_1:      db `","object":"model","created":1735689600,"owned_by":"llm.asm"}]}`,0
+k_models_def:    db `qwen3.5-35b-a3b`,0
+k_models_json:   db `{"object":"list","data":[{"id":"qwen3.5-35b-a3b","object":"model","created":1735689600,"owned_by":"llm.asm"}]}`
 K_MODELS_JSON_LEN equ ($ - k_models_json)
-k_models_json_36:   db `{"object":"list","data":[{"id":"qwen3.6-35b-a3b","object":"model","created":1735689600,"owned_by":"llm.asm"}]}`
-K_MODELS_JSON_36_LEN equ ($ - k_models_json_36)
 
 k_err_badreq:    db `{"error":{"message":"Bad HTTP request","type":"invalid_request_error"}}`
 K_ERR_BADREQ_LEN equ ($ - k_err_badreq)
@@ -89,46 +123,30 @@ k_err_badjson:   db `{"error":{"message":"Invalid JSON or empty messages array",
 K_ERR_BADJSON_LEN equ ($ - k_err_badjson)
 k_err_notfound:  db `{"error":{"message":"Not found","type":"not_found"}}`
 K_ERR_NOTFOUND_LEN equ ($ - k_err_notfound)
-k_err_large:     db `{"error":{"message":"Request body exceeds 24 KiB buffer","type":"invalid_request_error"}}`
+k_err_large:     db `{"error":{"message":"Request exceeds 24 KiB receive buffer","type":"invalid_request_error"}}`
 K_ERR_LARGE_LEN  equ ($ - k_err_large)
+k_err_ct:        db `{"error":{"message":"Content-Type must be application/json","type":"invalid_request_error"}}`
+K_ERR_CT_LEN     equ ($ - k_err_ct)
 k_err_noeng:     db `{"error":{"message":"Inference engine not loaded","type":"server_error"}}`
 K_ERR_NOENG_LEN  equ ($ - k_err_noeng)
 
-; /health JSON fragments
-k_hlth_0:        db `{"status":"ok","engine":"llm.asm","model":"`,0
-k_hlth_m35:      db `Qwen3.5-35B-A3B-Q4_K_M`,0
-k_hlth_m36:      db `Qwen3.6-35B-A3B-Q4_K_M`,0
-k_hlth_m08:      db `Qwen3.5-0.8B-Q8_0`,0
-k_hlth_gpu:      db `","gpu":"RTX 3090 GA102","temp_c":`,0
-k_hlth_ps:       db `,"pstate":`,0
-k_hlth_vu:       db `,"vram_used_mib":`,0
-k_hlth_vt:       db `,"vram_total_mib":`,0
-k_hlth_cu:       db `,"ctx_used":`,0
-k_hlth_cm:       db `,"ctx_max":`,0
-k_hlth_tps:      db `,"last_tps":`,0
-k_hlth_ip:       db `,"ip":"`,0
-k_hlth_port:     db `","port":8080,"rx_pkts":`,0
-k_hlth_tx:       db `,"tx_pkts":`,0
-k_hlth_end:      db `}`,0
+k_health:        db '{"status":"ok"}'
+K_HEALTH_LEN equ $ - k_health
+k_err_auth:      db '{"error":"Bearer token required"}'
+K_ERR_AUTH_LEN equ $ - k_err_auth
 
-; SSE chunks
-k_sse_pre:          db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"qwen3.5-35b-a3b","choices":[{"index":0,"delta":{"content":"`,0
-k_sse_pre_36:       db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"qwen3.6-35b-a3b","choices":[{"index":0,"delta":{"content":"`,0
-k_sse_post:         db `"},"finish_reason":null}]}\n\n`,0
+; SSE chunks (dynamic model name injected between _a and _b)
+k_sse_pre_a:     db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"`,0
+k_sse_pre_b:     db `","choices":[{"index":0,"delta":{"content":"`,0
+k_sse_post:      db `"},"finish_reason":null}]}\n\n`,0
 
-k_sse_done_stop:    db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"qwen3.5-35b-a3b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n`
-K_SSE_DONE_STOP_LEN equ ($ - k_sse_done_stop)
-k_sse_done_stop_36: db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"qwen3.6-35b-a3b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n`
-K_SSE_DONE_STOP_36_LEN equ ($ - k_sse_done_stop_36)
-
-k_sse_done_len:     db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"qwen3.5-35b-a3b","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n`
-K_SSE_DONE_LEN_LEN equ ($ - k_sse_done_len)
-k_sse_done_len_36:  db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"qwen3.6-35b-a3b","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n`
-K_SSE_DONE_LEN_36_LEN equ ($ - k_sse_done_len_36)
+k_sse_done_a:    db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"`,0
+k_sse_done_stop_b: db `","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n`,0
+k_sse_done_len_b:  db `","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n`,0
 
 ; Non-streaming OpenAI chat.completion JSON fragments
-k_cmpl_0:           db `{"id":"chatcmpl-asm","object":"chat.completion","created":1735689600,"model":"qwen3.5-35b-a3b","choices":[{"index":0,"message":{"role":"assistant","content":"`,0
-k_cmpl_0_36:        db `{"id":"chatcmpl-asm","object":"chat.completion","created":1735689600,"model":"qwen3.6-35b-a3b","choices":[{"index":0,"message":{"role":"assistant","content":"`,0
+k_cmpl_0a:       db `{"id":"chatcmpl-asm","object":"chat.completion","created":1735689600,"model":"`,0
+k_cmpl_0b:       db `","choices":[{"index":0,"message":{"role":"assistant","content":"`,0
 k_cmpl_1:        db `"},"finish_reason":"`,0
 k_fin_stop:      db `stop`,0
 k_fin_length:    db `length`,0

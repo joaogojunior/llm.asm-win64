@@ -85,9 +85,20 @@ default rel
 %define GPFIFO_COPY_USERD   0x180000
 
 section .rodata
+%ifdef SASS_SM120
+%include "qmd_v5_table.inc"
+%endif
 str_dev_ctl:    db "/dev/nvidiactl", 0
 str_dev_uvm:    db "/dev/nvidia-uvm", 0
 str_dev_pfx:    db "/dev/nvidia", 0
+; The kernels and QMD layout are fixed at build time, so gpu_init attaches only
+; the compute class they run on and fails before any submission otherwise.
+%ifdef SASS_SM120
+msg_no_class:   db "[FAIL] gpu_init: compute class not supported by this build: it is built for SM120 (TARGET=nvidia-gb20x) and RM rejected 0xCEC0 (GB20x). For SM86/SM89 build without TARGET=nvidia-gb20x.", 10
+%else
+msg_no_class:   db "[FAIL] gpu_init: compute class not supported by this build: it is built for SM86/SM89 and RM rejected 0xC9C0 and 0xC7C0. For GB20x (RTX 50xx, SM120) build asm-llm-gpu or q4k/test_q4k_bench with make TARGET=nvidia-gb20x; other binaries are not ported.", 10
+%endif
+msg_no_class_len equ $ - msg_no_class
 
 section .bss
 alignb 64
@@ -102,6 +113,10 @@ g_uvm_mapext:   resb UVM_MAPEXT_SIZE            ; 9264 bytes
 alignb 64
 g_tmp_params:   resb 512                        ; generic params scratch
 g_dev_path:     resb 32                         ; "/dev/nvidiaX\0"
+%ifdef SASS_SM120
+alignb 64
+g_qmd5_stage:   resb QMD_SIZE + QMD5_SIZE + 8   ; cached v03 copy + v05 build (gpu_qmd_to_v5)
+%endif
 
 section .text
 global gpu_init
@@ -110,6 +125,9 @@ global gpu_submit_compute
 global gpu_submit_copy
 global gpu_wait_u64
 global gpu_fill_qmd_base
+%ifdef SASS_SM120
+global gpu_qmd_to_v5
+%endif
 global gpu_dma_copy
 global sys_write_str
 global sys_print_u64
@@ -856,6 +874,101 @@ gpu_fill_qmd_base:
     pop     rbx
     ret
 
+%ifdef SASS_SM120
+; ============================================================================
+; gpu_qmd_to_v5(rdi = v03_qmd, rsi = v05_dst, rdx = dependent-pointer delta in bytes)
+; Blackwell (0xCEC0) only accepts QMD v05_00 (384 B). Callers keep authoring
+; v03_00 (256 B); this walks the generated qmd_v5_table.inc and rewrites a
+; finished v03 QMD into the v05 shadow just before launch. Each row moves one
+; field through an unaligned qword (width <= 56 bits). rdx is added (>> 8) to
+; DEPENDENT_QMD0_POINTER when that dependency is enabled, so a chain of v03
+; QMDs maps onto a chain of v05 shadows at a fixed byte offset.
+; QMDs live in uncached sysmem, so the work happens in a cached staging copy:
+; one 256 B read and one 384 B write per QMD reach the mapping.
+; ============================================================================
+gpu_qmd_to_v5:
+    push    rbx
+    push    r12
+    push    r13
+    push    rsi
+    mov     r13, rdx
+    mov     rsi, rdi
+    lea     rbx, [rel g_qmd5_stage]
+    ; The chains sit in uncached sysmem: 32-byte moves instead of rep movsq take
+    ; Qwen3-0.6B-Q8_0 pp512 from 53.8k to 63.4k tok/s on the RTX 5090.
+%assign i 0
+%rep QMD_SIZE / 32
+    vmovdqu ymm0, [rsi + i]
+    vmovdqu [rbx + i], ymm0
+%assign i i + 32
+%endrep
+    lea     r12, [rbx + QMD_SIZE]
+    mov     rdi, r12
+    xor     eax, eax
+    mov     ecx, (QMD5_SIZE + 8) / 8
+    rep     stosq
+    lea     r8, [rel qmd5_rows]
+    mov     r9d, QMD5_ROWS
+.row:
+    movzx   eax, word [r8]              ; src bit
+    movzx   edx, word [r8 + 2]          ; dst bit
+    mov     ecx, eax
+    shr     ecx, 3
+    mov     rsi, [rbx + rcx]
+    mov     ecx, eax
+    and     ecx, 7
+    shr     rsi, cl
+    movzx   ecx, byte [r8 + 4]          ; width
+    mov     eax, 1
+    shl     rax, cl
+    dec     rax
+    and     rsi, rax
+    movzx   ecx, byte [r8 + 5]          ; shift
+    shr     rsi, cl
+    mov     ecx, edx
+    and     ecx, 7
+    shl     rsi, cl
+    shr     edx, 3
+    or      [r12 + rdx], rsi
+    add     r8, 6
+    dec     r9d
+    jnz     .row
+
+    or      qword [r12 + (QMD5_MAJOR_BIT >> 3)], (5 << (QMD5_MAJOR_BIT & 7))
+    or      qword [r12 + (QMD5_TYPE_BIT >> 3)], (2 << (QMD5_TYPE_BIT & 7))   ; GRID_CTA
+    ; SM120 keeps two registers per thread for itself: a kernel that uses R0..R(n-1)
+    ; needs REGISTER_COUNT n + 2, or its top two registers read as zero.
+    movzx   eax, word [r12 + (QMD5_REGS_BIT >> 3)]
+    mov     ecx, eax
+    and     eax, 0x1ff
+    add     eax, 2
+    cmp     eax, 255
+    jbe     .regs_ok
+    mov     eax, 255
+.regs_ok:
+    and     ecx, ~0x1ff
+    or      ecx, eax
+    mov     [r12 + (QMD5_REGS_BIT >> 3)], cx
+    test    byte [rbx + QMD_DEP0_CTRL_OFF], 1                                 ; v03 DEPENDENT_QMD0_ENABLE
+    jz      .done
+    mov     rax, r13
+    sar     rax, 8
+    add     [r12 + (QMD5_DEP0_PTR_BIT >> 3)], eax
+.done:
+    pop     rdi
+%assign i 0
+%rep QMD5_SIZE / 32
+    vmovdqu ymm0, [r12 + i]
+    vmovdqu [rdi + i], ymm0
+%assign i i + 32
+%endrep
+    vzeroupper
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+%endif
+
 ; alloc_gpfifo_channel(edi = hObjError, rsi = gpfifo_off, rdx = userd_off) -> eax = hChannel (0 on fail)
 ; Tries R610+ 376-byte NV_CHANNEL_ALLOC_PARAMS first; if RM rejects with
 ; NV_ERR_INVALID_ARGUMENT (0x1f) or NV_ERR_INVALID_PARAM_STRUCT (0x20),
@@ -1327,6 +1440,20 @@ gpu_init:
     jz      .err23
     mov     [rbx + GPU_HCH_COMP], eax
 
+%ifdef SASS_SM120
+    ; Attach compute class: an SM120 build's kernels only run on BLACKWELL_COMPUTE_B
+    ; (0xCEC0, GB20x), which takes QMD v05_00. RM only lists the class native to the chip.
+    mov     edi, [rbx + GPU_HCH_COMP]
+    mov     esi, BLACKWELL_COMPUTE_B
+    xor     edx, edx
+    xor     ecx, ecx
+    mov     r8d, [rbx + GPU_HROOT]
+    call    rm_alloc
+    test    eax, eax
+    jz      .err_class
+    mov     dword [rbx + GPU_COMPUTE_CLASS], BLACKWELL_COMPUTE_B
+    mov     dword [rbx + GPU_SASS_VERSION], QMD_SASS_SM120
+%else
     ; Attach compute class: try ADA_COMPUTE_A (0xC9C0, SM89) then fallback to AMPERE_COMPUTE_B (0xC7C0, SM86)
     mov     edi, [rbx + GPU_HCH_COMP]
     mov     esi, ADA_COMPUTE_A
@@ -1347,9 +1474,10 @@ gpu_init:
     mov     r8d, [rbx + GPU_HROOT]
     call    rm_alloc
     test    eax, eax
-    jz      .err24
+    jz      .err_class
     mov     dword [rbx + GPU_COMPUTE_CLASS], AMPERE_COMPUTE_B
     mov     dword [rbx + GPU_SASS_VERSION], QMD_SASS_SM86
+%endif
 .comp_ok:
     mov     [rbx + GPU_HOBJ_COMP], eax
 
@@ -1416,7 +1544,12 @@ gpu_init:
     mov     [rbx + GPU_HCH_COPY], eax
 
     mov     edi, eax
+%ifdef SASS_SM120
+    mov     esi, BLACKWELL_DMA_COPY_B   ; GB20x copy engine
+%else
     mov     esi, AMPERE_DMA_COPY_B
+%endif
+    mov     [rbx + GPU_COPY_CLASS], esi
     xor     edx, edx
     xor     ecx, ecx
     mov     r8d, [rbx + GPU_HROOT]
@@ -1593,7 +1726,8 @@ gpu_init:
     xor     ecx, ecx
     mov     dword [r8 + rcx*4], NVM_HDR(4, NVC7C0_SET_OBJECT, 1)
     inc     ecx
-    mov     dword [r8 + rcx*4], AMPERE_DMA_COPY_B
+    mov     eax, [rbx + GPU_COPY_CLASS]
+    mov     [r8 + rcx*4], eax
     inc     ecx
     mov     dword [r8 + rcx*4], NVM_HDR(0, NVC56F_SEM_ADDR_LO, 5)
     inc     ecx
@@ -1626,6 +1760,14 @@ gpu_init:
 
     xor     eax, eax                    ; SUCCESS!
     jmp     .ret
+
+.err_class:                             ; no compute class for this build: nothing submitted yet
+    mov     edi, 2
+    lea     rsi, [rel msg_no_class]
+    mov     edx, msg_no_class_len
+    mov     eax, SYS_write
+    syscall
+    jmp     .err24
 
 %macro ERR_RET 1
 .err%1:

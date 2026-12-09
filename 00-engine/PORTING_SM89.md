@@ -45,7 +45,7 @@ make verify-sass TARGET=nvidia-ga10x NVDISASM=/usr/local/cuda/bin/nvdisasm
 ```
 
 ### Live L40S (`AD102GL [10de:26b9]`, driver `595.91.07`) Results (Unified Binary)
-- **Static binary verification (`readelf` / `file`):** All 5 built Linux-static binaries (`asm-llm-gpu`, `qwen35`, `multi-arch`, `asm-llm-server`, `llm-asm`, plus `test_hello`) have 0 dynamic libs (`INTERP`-free) and non-executable `RW` `GNU_STACK`. (Note: `asm-llm-gpu-os` has a pre-existing NASM 2.16 `-Werror` RIP-relative error in `pid1_gpu_os.asm`.)
+- **Static binary verification (`readelf` / `file`):** All 5 built Linux-static binaries (`asm-llm-gpu`, `qwen35`, `multi-arch`, `asm-llm-server`, `llm-asm`, plus `test_hello`) have 0 dynamic libs (`INTERP`-free) and non-executable `RW` `GNU_STACK`. (Note: `asm-llm-gpu-os` had a NASM 2.16 `-Werror` RIP-relative error in `pid1_gpu_os.asm`, fixed in #136.)
 - **`sass.py verify --arch SM89` & `--arch SM86`:** 0 encoding errors across `kernels_sm86.o` (62 entries, 16,048 insns) and `qwen35-moe/build/kernels.o` (95 entries, 19,778 insns), plus `test_hello.o` (1 entry, 17 insns).
 - **`test_hello` (unified binary, GPU 1):** Auto-detected `Compute(0xC9C0 / SM89)` + `Copy(0xC7B5)` + R595 ABI, passed 256/256 threads + DMA roundtrip (`out[0]=0x1000`, `out[255]=0x12fd`).
 - **`qwen35-moe/tests/test_model.py` (unified binary, GPU 1):** Passed all synthetic GGUF FP32 logit parity checks (max error `1.45e-06`) and BPE/control token tests.

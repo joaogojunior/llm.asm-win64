@@ -46,13 +46,6 @@
 ; TIPG: IPGT=10 | IPGR1=8(<<10) | IPGR2=6(<<20)
 %define E1000_TIPG_VAL      0x0060200A
 
-; Descriptor ring geometry (must be power of 2, bytes = cnt*16 multiple of 128)
-%define NET_RX_DESC_CNT     128
-%define NET_RX_DESC_MASK    127
-%define NET_TX_DESC_CNT     32
-%define NET_TX_DESC_MASK    31
-%define NET_PKT_BUF_STRIDE  2048
-
 ; TX descriptor command flags: EOP(1) | IFCS(2) | RS(8)
 %define E1000_TXD_CMD       0x0B
 %define E1000_DESC_DD       0x01
@@ -140,82 +133,22 @@ e1000_eerd_word:
     ret
 
 ; ----------------------------------------------------------------------------
-; net_init() -> eax = 1 if Intel e1000 NIC initialized & ready, 0 if absent
+; e1000_init() -> eax = 1 ready, 0 if reset or MAC discovery failed
 ; ----------------------------------------------------------------------------
-net_init:
-    push rbx
-    push rbp
+e1000_init:
     push r12
     push r13
     push r14
-    push r15
+    mov r14,[net_mmio]
 
-    mov byte [net_nic_ready],0
-    mov qword [net_rx_pkts],0
-    mov qword [net_tx_pkts],0
-
-    ; Populate HAL vtable pointers at runtime (100% PIC-safe)
-    lea rbx,[net_ops_table]
-    lea rax,[net_init]
-    mov [rbx+NET_OPS_INIT],rax
-    lea rax,[net_rx_poll]
-    mov [rbx+NET_OPS_RX_POLL],rax
-    lea rax,[net_tx_send]
-    mov [rbx+NET_OPS_TX_SEND],rax
-    lea rax,[net_get_mac]
-    mov [rbx+NET_OPS_GET_MAC],rax
-    lea rax,[net_link_status]
-    mov [rbx+NET_OPS_LINK_STATUS],rax
-
-    ; 1. Locate first supported Intel e1000 NIC in pci_list
-    lea r12,[pci_list]
-    mov r13d,[pci_count]
-    xor ebx,ebx
-.find_nic:
-    cmp ebx,r13d
-    jae .no_nic
-    mov eax,[r12+4]
-    call net_match_pci_id
-    test rax,rax
-    jnz .found_nic
-    add r12,64
-    inc ebx
-    jmp .find_nic
-
-.no_nic:
-    xor eax,eax
-    jmp .done
-
-.found_nic:
-    mov ecx,[r12+4]
-    mov [net_pci_id],ecx
-    lea rsi,[net_pci_id_table]
-    mov edx,[rax+NET_PCI_NAME_OFF]
-    add rdx,rsi
-    mov [net_name_ptr],rdx
-
-    mov r14,[r12+8]                     ; BAR0 MMIO physical base
-    test r14,r14
-    jz .no_nic
-    mov [net_bar0],r14
-
-    ; 2. Enable PCI Memory Space (bit 1) + Bus Master (bit 2) via ECAM
-    mov r15,[net_ecam]
-    test r15,r15
-    jz .skip_ecam
-    mov ax,[r15+4]
-    or ax,0x0006
-    mov [r15+4],ax
-.skip_ecam:
-
-    ; 3. Capture pre-reset MAC from RAL0/RAH0 if firmware/QEMU already loaded it
+    ; Capture pre-reset MAC from RAL0/RAH0 if firmware already loaded it.
     mov eax,[r14+E1000_RAL0]
     mov edx,[r14+E1000_RAH0]
     and edx,0xffff
     mov [net_mac+0],eax
     mov [net_mac+4],dx
 
-    ; 4. Mask all interrupts and issue software reset (CTRL.RST)
+    ; Mask interrupts and issue software reset (CTRL.RST).
     mov dword [r14+E1000_IMC],0xffffffff
     mov dword [r14+E1000_IMS],0
     mov eax,[r14+E1000_ICR]             ; read-to-clear pending ICR
@@ -234,6 +167,7 @@ net_init:
     pause
     dec ecx
     jnz .wait_rst
+    jmp .no_nic
 .rst_ok:
     ; Disable interrupts again after reset
     mov dword [r14+E1000_IMC],0xffffffff
@@ -248,7 +182,7 @@ net_init:
     mov edi,10
     call e1000_delay_ms
 
-    ; 5. Resolve hardware MAC: prefer post-reset RAL0/RAH0, then pre-reset, then EERD
+    ; Prefer post-reset RAL0/RAH0, then the saved MAC, then EEPROM.
     mov eax,[r14+E1000_RAL0]
     mov edx,[r14+E1000_RAH0]
     and edx,0xffff
@@ -303,7 +237,7 @@ net_init:
     cmp ecx,128
     jb .clr_mta
 
-    ; 6. Initialize 32-descriptor RX Ring (identity-mapped 64-bit physical DMA PA!)
+    ; Initialize the RX ring with identity-mapped 64-bit DMA addresses.
     lea r12,[net_rx_ring]
     lea r13,[net_rx_bufs]
     xor ecx,ecx
@@ -353,25 +287,22 @@ net_init:
     mov dword [r14+E1000_TIPG],E1000_TIPG_VAL
     mov dword [r14+E1000_TCTL],E1000_TCTL_VAL
 
-    mov byte [net_nic_ready],1
     mov eax,1
 
 .done:
-    pop r15
     pop r14
     pop r13
     pop r12
-    pop rbp
-    pop rbx
     ret
+.no_nic:
+    xor eax,eax
+    jmp .done
 
 ; ----------------------------------------------------------------------------
-; net_rx_poll(rdi=dst_buf, esi=max_len) -> eax = frame_len (0 if ring empty)
+; e1000_rx_poll(rdi=dst_buf, esi=max_len) -> eax = frame_len or 0
 ; Non-blocking! Zero MMIO reads when RX ring is empty.
 ; ----------------------------------------------------------------------------
-net_rx_poll:
-    cmp byte [net_nic_ready],0
-    je .empty
+e1000_rx_poll:
     push rbx
     push r12
     push r13
@@ -417,7 +348,7 @@ net_rx_poll:
 .recycle:
     mov qword [rdx+8],0                 ; clear length/status/errors for HW reuse
     sfence
-    mov r11,[net_bar0]
+    mov r11,[net_mmio]
     mov [r11+E1000_RDT],ebx             ; return descriptor ebx to hardware
     lea eax,[ebx+1]
     and eax,NET_RX_DESC_MASK
@@ -435,16 +366,13 @@ net_rx_poll:
     pop r13
     pop r12
     pop rbx
-.empty:
     xor eax,eax
     ret
 
 ; ----------------------------------------------------------------------------
-; net_tx_send(rdi=frame_ptr, esi=len) -> eax = 1 ok / 0 busy or invalid
+; e1000_tx_send(rdi=frame_ptr, esi=len) -> eax = 1 ok / 0 busy or invalid
 ; ----------------------------------------------------------------------------
-net_tx_send:
-    cmp byte [net_nic_ready],0
-    je .fail
+e1000_tx_send:
     cmp esi,14
     jb .fail
     cmp esi,1518
@@ -504,7 +432,7 @@ net_tx_send:
     lea eax,[ebx+1]
     and eax,NET_TX_DESC_MASK
     mov [net_tx_cur],eax
-    mov rdx,[net_bar0]
+    mov rdx,[net_mmio]
     mov [rdx+E1000_TDT],eax
     inc qword [net_tx_pkts]
 
@@ -517,26 +445,16 @@ net_tx_send:
     ret
 
 ; ----------------------------------------------------------------------------
-; net_get_mac(rdi=out_6bytes)
+; e1000_link_status() -> eax = 1 link up, 0 down
 ; ----------------------------------------------------------------------------
-net_get_mac:
-    mov eax,[net_mac+0]
-    mov [rdi+0],eax
-    mov ax,[net_mac+4]
-    mov [rdi+4],ax
-    ret
-
-; ----------------------------------------------------------------------------
-; net_link_status() -> eax = 1 link up / 0 down
-; ----------------------------------------------------------------------------
-net_link_status:
+e1000_link_status:
     xor eax,eax
-    cmp byte [net_nic_ready],0
-    je .done
-    mov rdx,[net_bar0]
-    test rdx,rdx
-    jz .done
+    mov rdx,[net_mmio]
     test dword [rdx+E1000_STATUS],E1000_STATUS_LU
     setnz al
-.done:
     ret
+
+align 4, db 0
+e1000_ops:
+    dd e1000_init - e1000_ops, e1000_rx_poll - e1000_ops
+    dd e1000_tx_send - e1000_ops, e1000_link_status - e1000_ops

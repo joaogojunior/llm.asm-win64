@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import stat
 import struct
 import subprocess
 import sys
@@ -14,6 +15,7 @@ SCRIPT = Path(__file__).with_name("merge_safetensors.py")
 def make_shard(path, name, data):
     header = json.dumps({name: {"dtype": "U8", "shape": [len(data)],
                                 "data_offsets": [0, len(data)]}}).encode()
+    header += b" " * (-len(header) % 8)
     path.write_bytes(struct.pack("<Q", len(header)) + header + data)
 
 
@@ -35,6 +37,28 @@ class MergeSafetensorsTests(unittest.TestCase):
                     self.assertIn("output must not be an input shard", result.stderr)
                     self.assertEqual(shard.read_bytes(), original)
 
+    def test_rejects_duplicate_tensors_without_replacing_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second, output = (Path(tmp) / name for name in ("a", "b", "out"))
+            make_shard(first, "x", b"abc")
+            make_shard(second, "x", b"def")
+            originals = (first.read_bytes(), second.read_bytes())
+            for inputs in ((first, second), (first, first)):
+                for previous in (None, b"previous good output"):
+                    with self.subTest(inputs=inputs, previous=previous):
+                        if previous is None:
+                            output.unlink(missing_ok=True)
+                        else:
+                            output.write_bytes(previous)
+                        entries = set(Path(tmp).iterdir())
+                        result = subprocess.run([sys.executable, SCRIPT, output, *inputs],
+                                                capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 2)
+                        self.assertIn("duplicate tensor 'x'", result.stderr)
+                        self.assertEqual(output.read_bytes() if output.exists() else None, previous)
+                        self.assertEqual((first.read_bytes(), second.read_bytes()), originals)
+                        self.assertEqual(set(Path(tmp).iterdir()), entries)
+
     def test_merges_distinct_shards(self):
         with tempfile.TemporaryDirectory() as tmp:
             first, second, output = (Path(tmp) / name for name in ("a", "b", "out"))
@@ -48,6 +72,112 @@ class MergeSafetensorsTests(unittest.TestCase):
             self.assertEqual(header["x"]["data_offsets"], [0, 3])
             self.assertEqual(header["y"]["data_offsets"], [3, 5])
             self.assertEqual(merged[8 + length:], b"abcde")
+
+    def test_truncated_shard_leaves_output_unchanged(self):
+        for previous in (None, b"previous output"):
+            with self.subTest(replace=previous is not None), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                shard, output = directory / "shard", directory / "out"
+                make_shard(shard, "x", b"abc")
+                complete_shard = shard.read_bytes()
+                shard.write_bytes(complete_shard[:-1])
+                if previous is not None:
+                    output.write_bytes(previous)
+                    output.chmod(0o640)
+                expected_mode = (output if previous is not None else shard).stat().st_mode & 0o777
+                entries = set(directory.iterdir())
+
+                command = [sys.executable, SCRIPT, output, shard]
+                result = subprocess.run(command, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("truncated shard:", result.stderr)
+                self.assertEqual(output.read_bytes() if output.exists() else None, previous)
+                self.assertEqual(set(directory.iterdir()), entries)
+
+                shard.write_bytes(complete_shard)
+                subprocess.run(command, check=True, capture_output=True)
+                merged = output.read_bytes()
+                length = struct.unpack("<Q", merged[:8])[0]
+                self.assertEqual(json.loads(merged[8:8 + length]),
+                                 {"x": {"dtype": "U8", "shape": [3], "data_offsets": [0, 3]}})
+                self.assertEqual(merged[8 + length:], b"abc")
+                self.assertEqual(output.stat().st_mode & 0o777, expected_mode)
+
+    def test_replaces_distinct_output_through_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shard, target, output = (Path(tmp) / name for name in ("shard", "target", "out"))
+            make_shard(shard, "x", b"abc")
+            target.write_bytes(b"previous output")
+            output.symlink_to(target.name)
+
+            subprocess.run([sys.executable, SCRIPT, output, shard], check=True,
+                           capture_output=True)
+
+            self.assertEqual(os.readlink(output), target.name)
+            self.assertEqual(target.read_bytes(), shard.read_bytes())
+
+    def test_new_output_after_symlink_parent_component(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            release = root / "release"
+            (release / "current").mkdir(parents=True)
+            (root / "active").symlink_to("release/current", target_is_directory=True)
+            shard = root / "shard"
+            make_shard(shard, "x", b"abc")
+
+            result = subprocess.run([sys.executable, SCRIPT, root / "active/../out", shard],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((release / "out").read_bytes(), shard.read_bytes())
+            self.assertEqual(set(release.iterdir()), {release / "current", release / "out"})
+            self.assertFalse((root / "out").exists())
+
+    def test_read_only_output_is_not_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shard, output, link = (Path(tmp) / name for name in ("shard", "out", "link"))
+            make_shard(shard, "x", b"abc")
+            output.write_bytes(b"previous output")
+            output.chmod(0o444)
+            if os.access(output, os.W_OK):
+                self.skipTest("current user has write access to mode 0444")
+            link.symlink_to(output.name)
+
+            for dest in (output, link):
+                with self.subTest(dest=dest):
+                    result = subprocess.run([sys.executable, SCRIPT, dest, shard],
+                                            capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(output.read_bytes(), b"previous output")
+                    self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o444)
+                    self.assertEqual(os.readlink(link), output.name)
+
+    def test_rejects_output_symlink_through_missing_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shard, target, output = (Path(tmp) / name for name in ("shard", "target", "out"))
+            make_shard(shard, "x", b"abc")
+            target.write_bytes(b"previous output")
+            link = Path("missing") / ".." / target.name
+            output.symlink_to(link)
+
+            result = subprocess.run([sys.executable, SCRIPT, output, shard],
+                                    capture_output=True, text=True)
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(os.readlink(output), str(link))
+            self.assertEqual(target.read_bytes(), b"previous output")
+
+    def test_rejects_fifo_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shard, fifo = (Path(tmp) / name for name in ("shard", "fifo"))
+            make_shard(shard, "x", b"abc")
+            os.mkfifo(fifo)
+
+            result = subprocess.run([sys.executable, SCRIPT, fifo, shard],
+                                    capture_output=True, text=True, timeout=5)
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("output must be a regular file", result.stderr)
+            self.assertTrue(stat.S_ISFIFO(fifo.stat().st_mode))
 
 
 if __name__ == "__main__":

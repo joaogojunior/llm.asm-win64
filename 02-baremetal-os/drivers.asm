@@ -27,6 +27,8 @@ global console_write_cstr
 global console_putc
 global console_readline
 global ps2_try_getc
+extern usb2ps2_poll
+extern usb2ps2_kbd_byte
 global pit_delay_us
 global timer_init
 global timer_ns
@@ -571,14 +573,17 @@ console_write_cstr:
 ; int32 ps2_try_getc(void) -> eax = ASCII (0..127) or -1 if no key
 ps2_try_getc:
     in      al, PS2_STATUS
+    cmp     al, 0xFF                    ; floating bus: no i8042 on the board
+    je      .try_usb
     test    al, 0x01                    ; Output buffer full?
-    jz      .none
+    jz      .try_usb
     test    al, 0x20                    ; Mouse data? Skip
     jnz     .drain_none
 
     xor     eax, eax
     in      al, PS2_DATA
 
+.decode:                                ; al = scancode set 1 byte (i8042 or usb2ps2)
     ; Ignore 0xE0 / 0xE1 extended prefix
     cmp     al, 0xE0
     je      .none
@@ -617,6 +622,12 @@ ps2_try_getc:
     jmp     .none
 .shift_off:
     mov     byte [rel ps2_shift], 0
+    jmp     .none
+.try_usb:                               ; no i8042 byte: take one from the USB keyboard
+    call    usb2ps2_poll
+    call    usb2ps2_kbd_byte
+    test    eax, eax
+    jns     .decode
     jmp     .none
 .drain_none:
     in      al, PS2_DATA

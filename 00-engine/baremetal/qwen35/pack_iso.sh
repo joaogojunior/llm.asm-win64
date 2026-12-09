@@ -4,9 +4,14 @@ GGUF="$1"
 OUT_ISO="$2"
 EFI_BIN="${3:-build/BOOTX64_QWEN35.EFI}"
 GSP_BIN="${4:-build/GSP.DAT}"
+PLE_GGUF="${5:-}"
 
 if [[ ! -f "$GGUF" ]]; then
     echo "Missing GGUF: $GGUF" >&2
+    exit 1
+fi
+if [[ -n "$PLE_GGUF" && ! -f "$PLE_GGUF" ]]; then
+    echo "Missing PLE_GGUF: $PLE_GGUF" >&2
     exit 1
 fi
 
@@ -30,14 +35,26 @@ if (( CUR_SZ > SUPER_OFF )); then
 fi
 
 truncate -s "$SUPER_OFF" "$OUT_ISO"
-GGUF_SZ=$(stat -c%s "$GGUF")
+GGUF_SZ=$(stat -L -c%s "$GGUF")
+GGUF_OFF=$((SUPER_OFF + 4096))
+PLE_SZ=0
+PLE_OFF=0
+if [[ -n "$PLE_GGUF" ]]; then
+    PLE_SZ=$(stat -L -c%s "$PLE_GGUF")
+    PLE_OFF=$(( ((GGUF_OFF + GGUF_SZ + 4095) / 4096) * 4096 ))
+fi
+
 python3 -c "
 import struct, sys
-sb = struct.pack('<8sQQ', b'ASMLGGUF', $GGUF_SZ, $((SUPER_OFF + 4096)))
+sb = struct.pack('<8sQQQQ', b'ASMLGGUF', $GGUF_SZ, $GGUF_OFF, $PLE_SZ, $PLE_OFF)
 sys.stdout.buffer.write(sb + b'\x00' * (4096 - len(sb)))
 " >> "$OUT_ISO"
 
 cat "$GGUF" >> "$OUT_ISO"
+if [[ -n "$PLE_GGUF" ]]; then
+    truncate -s "$PLE_OFF" "$OUT_ISO"
+    cat "$PLE_GGUF" >> "$OUT_ISO"
+fi
 
 # Pad to 2048-byte CD-ROM sector boundary (+64 KiB safety tail for aligned ReadBlocks)
 FINAL_SZ=$(stat -c%s "$OUT_ISO")

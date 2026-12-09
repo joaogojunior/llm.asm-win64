@@ -31,6 +31,8 @@ extern pretok_next
 ; text is first cut into the pieces of the reference tokenizer's regex
 ; pre-tokenizer (pretok.asm) and each piece is encoded by itself, so merges do
 ; not cross a piece. The bare-metal kernel has no pre-tokenizer.
+; All of the text or nothing: rax = TOK_TOO_LONG (-1) when its tokens do not
+; fit in max_toks.
 ; ----------------------------------------------------------------------------
 tok_encode_bpe:
 %ifndef BARE_METAL
@@ -50,8 +52,6 @@ tok_encode_bpe:
 .pt_lp:
     test    rbp, rbp
     jz      .pt_done
-    cmp     r14, r13
-    jae     .pt_done
     mov     rdi, rbx
     mov     rsi, rbp
     call    pretok_next
@@ -60,12 +60,16 @@ tok_encode_bpe:
     mov     rsi, r15
     lea     rdx, [r12 + r14*4]
     mov     rcx, r13
-    sub     rcx, r14
+    sub     rcx, r14                    ; room left (0 when full: any piece is too long)
     call    tok_bpe_piece
+    test    rax, rax
+    js      .pt_long
     add     r14, rax
     add     rbx, r15
     sub     rbp, r15
     jmp     .pt_lp
+.pt_long:
+    mov     r14, rax                    ; TOK_TOO_LONG
 .pt_done:
     mov     rax, r14
     pop     r15
@@ -78,6 +82,14 @@ tok_encode_bpe:
 %endif
 
 ; Byte-level BPE of one piece: same arguments and result as tok_encode_bpe.
+; The merges start from one token per byte, in out_toks when the piece has no
+; more bytes than max_toks. A longer piece is merged by the same loop in an
+; anonymous mapping with a slot per byte, and its tokens are copied to out_toks
+; if they fit: the same ids as with room for every byte, since the merges never
+; look at the room. TOK_TOO_LONG when they do not fit, when the piece has more
+; than TOK_WORK_SLOTS bytes or when the mapping fails. Raw syscalls, because
+; tokenizer.o is also linked into hosts without syscalls.o; none of those
+; passes less room than bytes.
 tok_bpe_piece:
     push    rbx
     push    rbp
@@ -85,19 +97,45 @@ tok_bpe_piece:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 40
+    mov     qword [rsp], 0              ; the mapping, 0: merged in out_toks
+    mov     [rsp + 8], rdx              ; out_toks
+    mov     [rsp + 16], rcx             ; max_toks
+    mov     [rsp + 24], rdi             ; text
+    mov     [rsp + 32], rsi             ; len
 
-    cmp     rsi, rcx
-    jbe     .len_ok
-    mov     rsi, rcx
-.len_ok:
     test    rsi, rsi
     jz      .ret_zero
-
+    mov     r15, rdx                    ; tokens: out_toks
+    cmp     rsi, rcx
+    jbe     .len_ok
+%ifdef BARE_METAL
+    mov     rsi, rcx                    ; the kernel's lines (1 KiB) never get here
+    test    rsi, rsi
+    jz      .ret_zero
+%else
+    cmp     rsi, TOK_WORK_SLOTS
+    ja      .too_long
+    xor     edi, edi                    ; mmap(0, len * 4, RW, PRIVATE | ANON, -1, 0)
+    shl     rsi, 2
+    mov     edx, 3
+    mov     r10d, 0x22
+    mov     r8, -1
+    xor     r9d, r9d
+    mov     eax, 9
+    syscall
+    cmp     rax, -4095
+    jae     .too_long
+    mov     [rsp], rax
+    mov     r15, rax                    ; tokens: the mapping
+    mov     rdi, [rsp + 24]
+    mov     rsi, [rsp + 32]
+%endif
+.len_ok:
     lea     r12, [rel g_ctx]
     mov     r8,  [r12 + CTX_B2T_PTR]    ; uint32 byte_to_tok[256]
     mov     r13, [r12 + CTX_HT_PTR]     ; MergeEntry[524288]
     mov     r14, [r12 + CTX_HT_MASK]    ; 524287
-    mov     r15, rdx                    ; out_toks
     mov     rbx, rsi                    ; n = len
 
     ; Step 1: map each raw UTF-8 byte -> single-byte base token ID
@@ -185,7 +223,30 @@ tok_bpe_piece:
     jmp     .exit
 .done:
     mov     rax, rbx
+%ifndef BARE_METAL
+    cmp     qword [rsp], 0
+    je      .exit
+    mov     r12, TOK_TOO_LONG
+    cmp     rax, [rsp + 16]
+    ja      .unmap
+    mov     r12, rax
+    mov     rdi, [rsp + 8]              ; the mapping -> out_toks
+    mov     rsi, r15
+    mov     rcx, rax
+    rep     movsd
+.unmap:
+    mov     rdi, [rsp]                  ; munmap(mapping, len * 4)
+    mov     rsi, [rsp + 32]
+    shl     rsi, 2
+    mov     eax, 11
+    syscall
+    mov     rax, r12
+    jmp     .exit
+.too_long:
+    mov     rax, TOK_TOO_LONG
+%endif
 .exit:
+    add     rsp, 40
     pop     r15
     pop     r14
     pop     r13
@@ -198,7 +259,8 @@ tok_bpe_piece:
 ; uint64 tok_build_chat_prompt(const char *prompt, uint32 *out_toks,
 ;                              uint64 max_toks, int raw_mode, int think_mode)
 ; rdi = prompt, rsi = out_toks, rdx = max_toks, rcx = raw_mode, r8 = think_mode
-; Returns total number of tokens written to out_toks.
+; Returns total number of tokens written to out_toks, or TOK_TOO_LONG (-1)
+; when the prompt does not fit.
 ; ----------------------------------------------------------------------------
 tok_build_chat_prompt:
     push    rbx
@@ -252,6 +314,8 @@ tok_build_chat_prompt:
     lea     rdx, [r13 + 12]
     lea     rcx, [r14 - 16]
     call    tok_encode_bpe
+    test    rax, rax
+    js      .done                       ; TOK_TOO_LONG
     lea     rcx, [rax + 3]              ; current count
 
     ; Suffix: <|im_end|> \n <|im_start|> assistant \n (5 tokens)

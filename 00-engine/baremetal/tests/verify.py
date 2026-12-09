@@ -300,6 +300,13 @@ def vbios_tests():
           " ".join(hex(x) for x in placements))
     args[0]=1<<20
     assert not asm("wpr_layout",placements,args)
+    for gib in (8,10,12,24,43,48):    # 10 GiB + 1 B and 43 GiB sit on MiB steps
+        for fb in (gib<<30,(gib<<30)-(1<<20),(gib<<30)+1):
+            per_gib=(96<<10)*-(-fb//(1<<30))         # 96 KiB per started GiB
+            want=((22+8+96)<<20)+-(-per_gib//(1<<20))*(1<<20)
+            assert asm("gsp_fw_heap_size",fb)==want,(fb,want)
+    assert [asm("gsp_fw_heap_size",g<<30)>>20 for g in (8,12,24,48)]==[127,128,129,131]
+    print("PASS R610 GSP heap size: 8/12/24/48 GiB -> 127/128/129/131 MiB, MiB-step edges")
 
 
 def mmu_tests(root):

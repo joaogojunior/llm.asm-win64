@@ -1,4 +1,4 @@
-"""Shared SM86/SM89 instruction forms. Offsets count bits from the low word."""
+"""Shared SM70/SM86/SM89 instruction forms. Offsets count bits from the low word."""
 from dataclasses import dataclass
 import re
 import struct
@@ -87,13 +87,18 @@ FORMS = {}
 OPCODES = {}
 
 
+ALL_ARCHES = ("SM70", "SM86", "SM89")
+SM8X = ("SM86", "SM89")
+
+
 class Form:
-    def __init__(self, name, lo, hi, template="", guarded=True, ada_only=False):
+    def __init__(self, name, lo, hi, template="", guarded=True, ada_only=False, arches=None):
         self.name = name
         self.base = lo | (hi << 64)
         self.template = template
         self.guarded = guarded
         self.ada_only = ada_only
+        self.arches = ("SM89",) if ada_only else (ALL_ARCHES if arches is None else tuple(arches))
         self.keys = re.findall(r"\{(\w)\}", template)
         pattern = re.escape(template).replace(r"\ ", r"\s*")
         mask = SCHEDULE | (GUARD if guarded else 0)
@@ -109,8 +114,8 @@ class Form:
         OPCODES.setdefault(lo & 0xfff, []).append(self)
 
 
-def form(name, lo, hi, template="", guarded=True, ada_only=False):
-    Form(name, lo, hi, template, guarded, ada_only)
+def form(name, lo, hi, template="", guarded=True, ada_only=False, arches=None):
+    Form(name, lo, hi, template, guarded, ada_only, arches)
 
 
 form("NOP", 0x7918, 0, guarded=False)
@@ -134,18 +139,18 @@ form("SHF.R.U32", 0x0819, 0x1600, "{D}, {A}, {N}, {C}")
 form("SHF.L.U32", 0x0219, 0x600, "{D}, {A}, {B}, {C}")
 form("PRMT", 0x0816, 0, "{D}, {A}, {H}, {C}")
 form("IDP.4A.S8.S8", 0x0226, 0x600, "{D}, {A}, {B}, {C}")
-form("IMMA.16832.S8.S8", 0x0237, 0x405c00, "{D}, {A}.ROW, {B}.COL, {C}")
+form("IMMA.16832.S8.S8", 0x0237, 0x405c00, "{D}, {A}.ROW, {B}.COL, {C}", arches=SM8X)
 # Ada FP8 forms from ptxas 12.8 sm_89 (m16n8k32 with FP32 accumulation).
 for a, a_flag in [("E4M3", 0), ("E5M2", 0x4000)]:
     for b, b_flag in [("E4M3", 0), ("E5M2", 0x8000)]:
         form(f"QMMA.16832.F32.{a}.{b}", 0x027a, 0x2c00 | a_flag | b_flag,
              "{D}, {A}.ROW, {B}.COL, {C}", ada_only=True)
-form("HMMA.16816.F32", 0x023c, 0x1800, "{D}, {A}, {B}, {C}")
-form("I2IP.S8.S32.SAT", 0x0239, 0x1000, "{D}, {A}, {B}, {C}")
-form("F2FP.PACK_AB", 0x023e, 0xff, "{D}, {A}, {B}")
+form("HMMA.16816.F32", 0x023c, 0x1800, "{D}, {A}, {B}, {C}", arches=SM8X)
+form("I2IP.S8.S32.SAT", 0x0239, 0x1000, "{D}, {A}, {B}, {C}", arches=SM8X)
+form("F2FP.PACK_AB", 0x023e, 0xff, "{D}, {A}, {B}", arches=SM8X)
 for pred, bit in [("PT", 0x3800000), ("!PT", 0x7800000)]:
-    form("IMNMX", 0x0817, bit | 0x200, "{D}, {A}, {I}, " + pred)
-    form("IMNMX.U32", 0x0217, bit, "{D}, {A}, {B}, " + pred)
+    form("IMNMX", 0x0817, bit | 0x200, "{D}, {A}, {I}, " + pred, arches=SM8X)
+    form("IMNMX.U32", 0x0217, bit, "{D}, {A}, {B}, " + pred, arches=SM8X)
     form("FMNMX", 0x0209, bit, "{D}, {A}, {B}, " + pred)
     form("FMNMX", (1 << 62) | 0x0209, bit, "{D}, {A}, |{B}|, " + pred)
 for cmp, cond in enumerate(("LT", "EQ", "LE", "GT", "NE", "GE"), 1):
@@ -156,8 +161,8 @@ for cmp, cond in enumerate(("LT", "EQ", "LE", "GT", "NE", "GE"), 1):
         form(name, 0x080c, hi, "{P}, PT, {A}, {I}, PT")
     form(f"FSETP.{cond}.AND", 0x020b, 0x3f00000 | cmp << 12, "{P}, PT, {A}, {B}, PT")
 
-for name, opcode, hi in [("I2FP.F32.S32",0x245,0x201400),
-                          ("F2I.NTZ",0x305,0x203100), ("POPC",0x309,0)]:
+form("I2FP.F32.S32", 0x245, 0x201400, "{D}, {B}", arches=SM8X)
+for name, opcode, hi in [("F2I.NTZ",0x305,0x203100), ("POPC",0x309,0)]:
     form(name, opcode, hi, "{D}, {B}")
 for code, name in enumerate(("COS", "SIN", "EX2", "LG2", "RCP", "RSQ")):
     form("MUFU." + name, 0x308, code << 10, "{D}, {B}")
@@ -178,17 +183,51 @@ form("HFMA2", 0x231, 0, "{D}, {A}, {B}, {C}")
 form("HFMA2", 0x231, 0x100000, "{D}, {A}, {B}, -{C}")
 form("HMUL2", 0x232, 0, "{D}, {A}, {B}")
 for half, lo in enumerate([0x20000000ff000230, 0x30000000ff000230]):
-    form("HADD2.F32", lo, 0x4100, "{D}, -RZ, {B}" + f".H{half}_H{half}")
+    form("HADD2.F32", lo, 0x4100, "{D}, -RZ, {B}" + f".H{half}_H{half}", arches=SM8X)
 for name, mode in [("BFLY", 3 << 58), ("IDX", 0)]:
     form("SHFL." + name, mode | 0x1f0000000f89, 0xe0000, "PT, {D}, {A}, {J}, 0x1f")
 
 for suffix, size in [(".U8",0), (".S8",1), (".U16",2), ("",4), (".64",5), (".128",6)]:
-    form("LDG.E" + suffix, 0x3f00000981, 0xc1e1100 | size << 9, "{D}, [{A}.64+{O}]")
+    form("LDG.E" + suffix, 0x3f00000981, 0xc1e1100 | size << 9, "{D}, [{A}.64+{O}]", arches=SM8X)
     if suffix != ".S8":
-        form("STG.E" + suffix, 0x986, 0xc10113f | size << 9, "[{A}.64+{O}], {B}")
+        form("STG.E" + suffix, 0x986, 0xc10113f | size << 9, "[{A}.64+{O}], {B}", arches=SM8X)
     if size >= 2:
         form("LDS" + suffix, 0x984, size << 9, "{D}, [{A}+{O}]")
         form("STS" + suffix, 0x388, size << 9, "[{A}+{O}], {B}")
 for transpose, flag in [("M88",0), ("MT88",0x4000)]:
     for width in (2, 4):
-        form(f"LDSM.16.{transpose}.{width}", 0x83b, flag | width << 7, "{D}, [{A}+{O}]")
+        form(f"LDSM.16.{transpose}.{width}", 0x83b, flag | width << 7, "{D}, [{A}+{O}]", arches=SM8X)
+
+
+# Immediate SEL form (shared across SM70/SM86/SM89)
+form("SEL", 0x0807, 0, "{D}, {A}, {I}, {Q}")
+
+# Volta SM70 forms (verified against CUDA 12.9.2 ptxas / nvdisasm -b SM70)
+form("F2F.F16.F32", 0x0304, 0x00200800, "{D}, {B}", arches=("SM70",))
+form("F2I.TRUNC.NTZ", 0x0305, 0x0020f100, "{D}, {B}", arches=("SM70",))
+for half, hi in enumerate((0x4800, 0x4c00)):
+    form("HADD2.F32", 0xa00000ff00000230, hi, "{D}, {A}" + f".H{half}_H{half}, -RZ.H0_H0", arches=("SM70",))
+for step in range(4):
+    form(f"HMMA.884.F32.F32.STEP{step}", 0x0236, 0x5400 | (step << 15),
+         "{D}, {A}.ROW, {B}.COL, {C}", arches=("SM70",))
+    form(f"HMMA.884.F32.F32.STEP{step}", 0x0236, 0x5000 | (step << 15),
+         "{D}, {A}.ROW, {B}.ROW, {C}", arches=("SM70",))
+for suffix, size in [(".U8",0), (".S8",1), (".U16",2), ("",4), (".64",5), (".128",6)]:
+    form("LDG.E" + suffix + ".SYS", 0x0381, 0x001ee100 | size << 9, "{D}, [{A}+{O}]", arches=("SM70",))
+    if suffix != ".S8":
+        form("STG.E" + suffix + ".SYS", 0x0386, 0x0010e100 | size << 9, "[{A}+{O}], {B}", arches=("SM70",))
+form("LDG.E.STRONG.SYS", 0x0381, 0x001f6900, "{D}, [{A}+{O}]", arches=("SM70",))
+form("LDG.E.128.STRONG.SYS", 0x0381, 0x001f6d00, "{D}, [{A}+{O}]", arches=("SM70",))
+form("STG.E.STRONG.SYS", 0x0386, 0x00116900, "[{A}+{O}], {B}", arches=("SM70",))
+form("MEMBAR.ALL.SYS", 0x0992, 0x0000b000, "", arches=("SM70",))
+form("ERRBAR", 0x09ab, 0, "", arches=("SM70",))
+form("CCTL.IVALL", 0xff00098f, 0x02000000, "", arches=("SM70",))
+form("WARPSYNC", 0xffffffff00007948, 0x03800000, "0xffffffff", guarded=False, arches=("SM70",))
+form("LDG.E.EF.SYS", 0x0381, 0x000ee900, "{D}, [{A}+{O}]", arches=("SM70",))
+form("LDG.E.EF.64.SYS", 0x0381, 0x000eeb00, "{D}, [{A}+{O}]", arches=("SM70",))
+form("LDG.E.EF.128.SYS", 0x0381, 0x000eed00, "{D}, [{A}+{O}]", arches=("SM70",))
+form("LDG.E.EF.S8.SYS", 0x0381, 0x000ee300, "{D}, [{A}+{O}]", arches=("SM70",))
+form("LDG.E.EF.U16.SYS", 0x0381, 0x000ee500, "{D}, [{A}+{O}]", arches=("SM70",))
+form("LDG.E.CONSTANT.SYS", 0x0381, 0x001e6900, "{D}, [{A}+{O}]", arches=("SM70",))
+form("LDG.E.64.CONSTANT.SYS", 0x0381, 0x001e6b00, "{D}, [{A}+{O}]", arches=("SM70",))
+form("LDG.E.128.CONSTANT.SYS", 0x0381, 0x001e6d00, "{D}, [{A}+{O}]", arches=("SM70",))

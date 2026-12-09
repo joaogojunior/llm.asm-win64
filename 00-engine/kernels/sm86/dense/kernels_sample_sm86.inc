@@ -57,12 +57,12 @@ k_sample_candidates:
         ; Invalid lanes compare against -infinity when filtering is disabled.
         S_ISETP_U32_R   CMP_LT, P1, R20, R10, CTRL_YLD(13), PRED_P1
         dq 0x7806 | (R18 << 16)
-        dq (7 << 17) | (P1 << 23) | (1 << 8) | CTRL_ALU(6)
+        dq (7 << 17) | (P1 << 23) | (1 << 8) | CTRL_WAIT(WB120(8), 6) ; SM120: previous STS read R18
         S_STG_E         R6, 128*_v, (24+_v), CTRL_ALU(1), PRED_P1
-        S_STS           R19, 4*_v, R18, CTRL_ALU(6), PRED_P2
+        S_STS           R19, 4*_v, R18, CTRL_RD(RB120(3), 6), PRED_P2
         %assign _v _v+1
     %endrep
-    S_BAR_SYNC          CTRL_ALU(6)
+    S_BAR_SYNC          CTRL_WAIT(WB120(8), 6)
     S_ISETP_U32_I       CMP_NE, P0, R17, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
     S_SHL_I             R19, R12, 2, CTRL_ALU(6)

@@ -1,8 +1,8 @@
-# Phase 2: Bare-Metal Bootable Qwen3-0.6B OS in 39 KB of Pure Assembly
+# Phase 2: Bare-Metal Bootable Qwen3-0.6B OS in 50 KB of Pure Assembly
 
 A standalone bootable x86-64 operating system that runs **Qwen/Qwen3-0.6B** directly on hardware or KVM with **no Linux, no Windows, no C, no Rust, and no libc**.
 
-- **39,188 bytes** stripped static Multiboot 1 kernel (`FAST_Q8=1`, default: `.text` = 29,101 B, `.rodata` = 5,741 B, `.bss` = 2.8 MiB `NOBITS`, zero dynamic dependencies), or **32,332 bytes** (`FAST_Q8=0`, legacy Q8_0xFP32).
+- **51,480 bytes** stripped static Multiboot 1 kernel (`FAST_Q8=1`, default: `.text` = 40,307 B, `.rodata` = 6,832 B, `.bss` = 3.1 MiB `NOBITS`, zero dynamic dependencies), or **44,232 bytes** (`FAST_Q8=0`, legacy Q8_0xFP32). This includes the xHCI USB keyboard driver (`shared/usb/`: the controller core `xhci.asm` plus the HID class driver `usb2ps2.asm`, about 6 KB; its DMA buffers are most of the extra `.bss`).
 - **74-94 ms cold boot** to interactive `asm-llm>` multi-turn chat with persistent KV-cache across turns, all SMP cores online, and the `.asmbin` v2 (`614 MiB` FP16 scales), v1 (`649 MiB` FP32 scales), or v4 Q4_0 / Q4_K model bound zero-copy from physical RAM on 2 MiB huge pages. The banner prints `Q8_0`, `Q4_0`, or `Q4_K` (and `-mix` / `-all` when some tensors stay Q8 or the embedding is Q4).
 - **100% token-exact and byte-for-byte parity** with [Phase 1](../01-qwen3-inference/) across `1..32` vCPUs.
 - **134.9 tok/s** decode on QEMU KVM (AMD EPYC 7642, 16 vCPUs; **23.7 tok/s** at 1 vCPU, **118.1 tok/s** at 8 vCPUs, **136.6 tok/s** peak) and **55.4 tok/s** live on a **0 GB disk Proxmox VE VM** (Intel Xeon E5-2670 v3, 12 cores).
@@ -95,7 +95,7 @@ qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 16 \
 
 ### Option B: Bootable Hybrid BIOS+UEFI ISO
 
-Packages the 39 KB kernel, GRUB2 Multiboot 1 config, and the 649 MiB `.asmbin` model into a single self-contained `~661 MiB` bootable ISO (`build/asm-llm-os.iso`):
+Packages the 50 KB kernel, GRUB2 Multiboot 1 config, and the 649 MiB `.asmbin` model into a single self-contained `~661 MiB` bootable ISO (`build/asm-llm-os.iso`):
 
 ```bash
 make os-iso MODEL=models/qwen3-0.6b-q8_0.asmbin
@@ -114,7 +114,7 @@ qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 16 \
   -cdrom build/asm-llm-os.iso -nographic
 ```
 
-UEFI has no VGA text mode. On a UEFI boot GRUB hands the kernel the firmware's GOP framebuffer (`gfxpayload=keep`), and `fbcon.asm` draws the same 80x25 colour console on it: 8x16 cells from the public-domain font8x8 glyphs, scaled 2x on screens of at least 1280x800, centred. 24 and 32 bpp direct-RGB modes below 4 GiB are supported. Other modes, or no framebuffer, fall back to the serial console. BIOS boots are unchanged and keep real VGA text mode. To see the screen under OVMF, drop `-nographic` and add `-serial stdio`. On real UEFI boards, PS/2 keyboard input depends on the firmware's legacy USB emulation. COM1 serial always works.
+UEFI has no VGA text mode. On a UEFI boot GRUB hands the kernel the firmware's GOP framebuffer (`gfxpayload=keep`), and `fbcon.asm` draws the same 80x25 colour console on it: 8x16 cells from the public-domain font8x8 glyphs, scaled 2x on screens of at least 1280x800, centred. 24 and 32 bpp direct-RGB modes below 4 GiB are supported. Other modes, or no framebuffer, fall back to the serial console. BIOS boots are unchanged and keep real VGA text mode. To see the screen under OVMF, drop `-nographic` and add `-serial stdio`. On a UEFI board the firmware's USB-to-PS/2 emulation is usually off, so the kernel drives a USB keyboard on an xHCI controller itself (`shared/usb/usb2ps2.asm` on top of `shared/usb/xhci.asm`: boot-protocol keyboards, no hubs, devices present at boot) and feeds the same scancode path as the i8042. A PS/2 keyboard and COM1 serial work as before; a board with no COM1 is handled.
 
 ### Option C: Deploying on Proxmox VE (0 GB Disk VM)
 
@@ -174,6 +174,7 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 | `/tokens <text>` | Count the proposed prompt with the loaded tokenizer and current raw/think settings. Includes chat-template tokens in chat mode, before context-length clipping. Preserves history and pending `/more` continuation. |
 | `/status` | Print one versioned JSON readiness record with the active core count and live chat context usage |
 | `/bench` | Reset KV-cache and run built-in latency/throughput benchmark prompt |
+| `/tlog`, `/tlog dump`, `/tlog wrap`, `/tlog nowrap`, `/tlog clear` | `TLOG=1` builds only. A bare `/tlog` shows the usage and the state; any other unrecognised `/tlog ...` line shows the usage. Token log of the current session: how many tokens it holds (of its capacity), how many were recorded and how many were not, and whether it overwrites when full; or print the kept token ids, oldest first, as one comma separated line; or switch overwriting on or off (all sessions); or `/tlog clear`, which shows what the log holds and asks for `/tlog clear yes`, which empties the current session's log (its counts and full-ring notices start again; other sessions are not touched). See `tlog=` |
 | `/clock` | Print TSC MHz vs effective frequency from APERF/MPERF (`0` / `n/a` when APERF does not increment, e.g. QEMU TCG) |
 | `/turbo on`, `/turbo off` | Apply or park the performance policy (EIST/HWP or `PERF_CTL`). Turbo is on at boot. Bare `/turbo` prints the current clock. |
 | `/new` | Multi-session builds: allocate a fresh isolated session and switch to it. Single-session builds: same as `/clear` |
@@ -204,11 +205,17 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 | `print_tokens=0\|1` | `0` | Print `PROMPT_TOKENS:` and `GEN_TOKENS:` markers |
 | `shutdown=0\|1` | `0` | Power off via ACPI after batch prompt completes |
 | `selftest=0\|1` | `0` | UEFI boots: also run the RAM read/write and heap allocation tests above 4 GiB (skips the loaded model) |
+| `tlog=KiB` | `1024` | `TLOG=1` builds only. Size of the token log, per chat session (with `MAX_CHAT_SESSIONS=4` the heap holds 4 of them): a buffer that records every prompt token that is prefilled and every token generated, 4 bytes each (1 MiB = 262,144 tokens), allocated from the heap before the model. `/clear` and context resets leave it alone, so it keeps the whole history while the KV-cache holds only the context. When less than one more turn fits (`ctx` + 2 x `max_tokens`, at most half the log) a notice is printed once, so there is still room to `/tlog dump` before anything is lost. When it is full it stops recording (the rest is counted as not recorded and a notice is printed once) unless overwriting is on. `0` turns it off. Every session has its own log and records only its own tokens |
+| `tlog_wrap=0\|1` | `0` | `TLOG=1` builds only. `1`: a full token log overwrites its oldest tokens instead of stopping (`/tlog wrap` and `/tlog nowrap` change this while running) |
 | `taps=0\|1` | `0` | qwen35 kernel only: print one `TAP` line (f64 sum, sum of abs, sum of squares, first 8 values) per layer and position, for comparison with a reference via `scripts/diff_taps.py` |
 | `logits=0\|1` | `0` | qwen35 kernel only: print the top-5 logits (`LG id:f32bits`) of every sampled token |
 | `batch=N` | `32` | Prefill chunk size (`0`/`1` = token by token); batched prefill is bit-identical |
 
 ---
+
+## Token log (`TLOG=1`)
+
+`make os TLOG=1` (output `build/asm-llm-os-tlog.elf`, its own object directory) keeps a log of every token the kernel prefills and generates, one ring per chat session, with `/tlog` to look at it. It is off by default; without it the kernel has none of its code or hooks. The log is in RAM: it survives `/clear` and context resets, not a reboot. It holds the prompt tokens as prefilled and the reply tokens as printed: the end-of-reply token and the `<|im_end|>` and newline that close a turn in the KV-cache are not recorded. A `/bench` run's prompt and reply go into the current session's log too. Size: `TLOG=1` adds 2,600 bytes to the kernel (65,824 against 63,224 at the time of writing; about 2.4 KB of it is `.text` and `.rodata`); the rings themselves come from the heap at boot (`tlog=KiB`).
 
 ## Architecture Overview
 
@@ -229,7 +236,7 @@ Phase 2 compiles the exact same `shared/math.asm`, `shared/matmul.asm`, `shared/
 
 ## Qwen3.5-2B
 
-Qwen3.5-2B is a hybrid model: 18 Gated DeltaNet layers (linear attention with a recurrent state and a short causal convolution) and 6 full-attention layers with an output gate and partial RoPE, tied embeddings, 248k vocabulary. It runs on a second kernel that is selected at build time, like `FAST_Q8`: `make os-qwen35` (equivalent to `make os MODEL_ARCH=qwen35`) assembles the shared sources with `-DQWEN35=1` and writes `build/asm-llm-os-qwen35.elf` (34,632 bytes with `FAST_Q8=1`, 33,992 with `FAST_Q8=0`). The default build is unchanged: it produces the same kernel as `main`, byte for byte, and reads `.asmbin` v1/v2. The qwen35 kernel reads only `.asmbin` v3 (layout in [scripts/ASMBIN_V3.md](../scripts/ASMBIN_V3.md)) and rejects other versions. At load it checks the v3 header, the layer descriptor table and every tensor extent against the module size, and stops with an `error: ...` line if the file is damaged or has a shape it cannot run.
+Qwen3.5-2B is a hybrid model: 18 Gated DeltaNet layers (linear attention with a recurrent state and a short causal convolution) and 6 full-attention layers with an output gate and partial RoPE, tied embeddings, 248k vocabulary. It runs on a second kernel that is selected at build time, like `FAST_Q8`: `make os-qwen35` (equivalent to `make os MODEL_ARCH=qwen35`) assembles the shared sources with `-DQWEN35=1` and writes `build/asm-llm-os-qwen35.elf` (52,376 bytes with `FAST_Q8=1`, 48,840 with `FAST_Q8=0`). The default build is unchanged: it produces the same kernel as `main`, byte for byte, and reads `.asmbin` v1/v2. The qwen35 kernel reads only `.asmbin` v3 (layout in [scripts/ASMBIN_V3.md](../scripts/ASMBIN_V3.md)) and rejects other versions. At load it checks the v3 header, the layer descriptor table and every tensor extent against the module size, and stops with an `error: ...` line if the file is damaged or has a shape it cannot run.
 
 ```bash
 # Export (Qwen3.5 is detected from config.json and written as v3, about 2.0 GB)

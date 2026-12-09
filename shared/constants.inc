@@ -112,6 +112,7 @@
 %define HDR_FLAGS2          168         ; u32, see HDR_FLAG2_*
 %define HDR_FLAG2_ATTN_OUT_GATE 1       ; full-attn q_proj also carries a sigmoid output gate
 %define HDR_FLAG2_NORMS_1PW_BAKED 2     ; exporter already stored (1+w) for zero-centered norms
+%define HDR_FLAG2_EXT_QUANT 4           ; DESC_QTYPES gives the weight type of slots 2..5 (else it is 0)
 ; 172 reserved. Chat-template token ids / sampling limit (all 0 for Qwen3 files -> asm falls back to TOK_* below):
 %define HDR_TOK_ENDOFTEXT   176
 %define HDR_TOK_IM_START    180
@@ -128,8 +129,10 @@
 
 %ifdef QWEN35
 ; --- Per-layer descriptor table (HDR_OFF_LAYER_TABLE, n_layers entries) ---
-%define DESC_STRIDE         136         ; u32 type, u32 reserved, 16 x u64 absolute file offsets
+%define DESC_STRIDE         136         ; u32 type, u32 qtypes, 16 x u64 absolute file offsets
 %define DESC_TYPE           0
+%define DESC_QTYPES         4           ; 2 bits per slot i at bit 2i (slots 2..5): 0 Q8_0, 1 Q4_0
+                                        ; (the matmul_set_wq4 type); 0 unless HDR_FLAG2_EXT_QUANT
 %define DESC_OFFS           8
 %define LAYER_TYPE_FULL_ATTN 0          ; Qwen3 full attention (only type the kernel runs)
 %define LAYER_TYPE_LINEAR_ATTN 1        ; Qwen3.5 gated DeltaNet
@@ -174,7 +177,11 @@
 %define TOK_NL2             271
 
 ; --- Model shape limits (model_check in transformer.asm) ---
-%define MODEL_MAX_K         16384       ; = Q8_MAX_K in matmul.asm (q8_xq size)
+%ifdef QWEN35
+%define MODEL_MAX_K         32768       ; Qwen3.8-27B down_proj rows are 17408 wide
+%else
+%define MODEL_MAX_K         16384
+%endif                                  ; = Q8_MAX_K in matmul.asm (q8_xq size)
 %define MODEL_MAX_LAYERS    255         ; sanity bound; Qwen3-32B has 64
 %define MODEL_HT_MASK       0x7FFFF     ; 2^19 - 1 (HT_SHIFT)
 %define TOK_HEADER_BYTES    64          ; tokenizer section header
@@ -186,6 +193,11 @@
 %define WORKER_STACK_SIZE   65536
 %define MAX_PROMPT_TOKENS   8192
 %define MAX_GEN_TOKENS      8192
+; BPE starts with one token per byte: a piece of text longer than the room for
+; its tokens is merged in a buffer of its own (tokenizer.asm), of at most this
+; many slots: the longest argument Linux passes (MAX_ARG_STRLEN, 128 KiB)
+%define TOK_WORK_SLOTS      131072
+%define TOK_TOO_LONG        -1          ; tok_encode_bpe: the tokens do not fit
 
 ; --- Runtime Context Struct (g_ctx, CTX_SIZE bytes in .bss) ---
 %define CTX_MMAP_BASE       0
@@ -252,14 +264,14 @@
 ; --- Qwen3.5 additions (relocated arena pointers first, 4 entries) ---
 %define CTX_BUF_DN_STATE    384         ; DeltaNet S [n_lin][H][128][128] f32 (zeroed at pos 0)
 %define CTX_BUF_DN_CONV     392         ; conv state [n_lin][3][conv_dim] f32 (adjacent to DN_STATE, zeroed with it)
-%define CTX_BUF_MISC        400         ; 1 KiB scratch: +0 a[H], +128 b[H], +512 delta[128]
+%define CTX_BUF_MISC        400         ; 1 KiB scratch: +0 a[Hv], +256 b[Hv]
 %define CTX_BUF_ONES        408         ; conv_dim x 1.0f (silu(x) = silu_mul(x, ones))
 %define CTX_N_RELOC2        4
 %define CTX_N_FULL          416         ; number of full-attention layers (KV cache layers)
 %define CTX_N_LIN           424         ; number of DeltaNet layers
 %define CTX_ROT_DIM         432
 %define CTX_FLAGS2          440
-%define CTX_LIN_HEADS       448         ; Hk == Hv
+%define CTX_LIN_HEADS       448         ; Hv (a multiple of Hk)
 %define CTX_LIN_DIM         456         ; Dk == Dv == 128 (asserted)
 %define CTX_CONV_DIM        464         ; 2*Hk*Dk + Hv*Dv
 %define CTX_VAL_DIM         472         ; Hv*Dv
@@ -282,6 +294,7 @@
 %define CTX_KV_HEAD_BYTES   600         ; uint64: stride between kv heads (Linux: a whole context of positions)
 %define CTX_KV_V_OFF        608         ; uint64: offset of the V half from a block's K
 %define CTX_KV_BLOCK_BYTES  616         ; uint64: total bytes per block (K half + V half)
+%define CTX_KEY_DIM         624         ; Hk*Dk: q and k region size in the DeltaNet projection
 %define CTX_SIZE            640
 %else
 ; Q4_0 / Q4_K (v4): row_stride(K) = (K >> q4) + (K >> scale_shift), q4 = 1 for Q4, 0 for Q8_0
@@ -311,6 +324,7 @@
 %endif
 
 ; --- Batched prefill ---
+%define TP_CHUNK_BYTES      262144      ; max weight bytes of one pool chunk (L2-resident)
 %define PREFILL_BATCH_MAX   32          ; max tokens per transformer_forward_batch
 %define PREFILL_MAX_K       MODEL_MAX_K ; max matmul K of the batched path: any model that loads
 ; Quantized activation slots; strides padded off 4 KiB multiples (L1D sets)

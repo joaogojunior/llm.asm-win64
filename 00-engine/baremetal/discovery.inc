@@ -221,9 +221,17 @@ scan_pci:
     call net_match_pci_id
     test rax,rax
     jz .record
-    cmp qword [net_ecam],0
+    mov r8,[net_pci_record]
+    test r8,r8
+    jz .select_nic
+    ; Keep the first Intel NIC if both drivers have a PCI candidate.
+    cmp word [r8+4],0x10ec
     jne .record
+    cmp word [rdi+4],0x8086
+    jne .record
+.select_nic:
     mov [net_ecam],rsi
+    mov [net_pci_record],rdi
 .record:
     mov ax,[r13+8]
     mov [rdi+2],ax

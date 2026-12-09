@@ -24,11 +24,12 @@ E = {
     "flags": "error: model header has unknown bits in flags or flags2",
     "rot": "error: rot_dim must be 0 or a multiple of 16 up to head_dim",
     "tokid": "error: a chat token id or the argmax limit in the v3 header is outside the vocabulary",
-    "lin": "error: DeltaNet layers need Hk == Hv in 1..32, Dk == Dv == 128 and conv kernel 4",
+    "lin": "error: DeltaNet layers need Hv = r * Hk <= 64, Dk == Dv == 128 and conv kernel 4",
     "ltab": "error: layer descriptor table lies outside the file",
     "ltype": "error: unknown layer type in the descriptor table",
     "lrange": "error: a layer tensor in the descriptor table lies outside the file",
     "range": "error: a tensor in the model header lies outside the file",
+    "qtype": "error: descriptor weight types need flags2 EXT_QUANT, Q8_0 or Q4_0 on slots 2..5, and K a multiple of 64",
 }
 
 
@@ -51,6 +52,8 @@ def cases(hdr):
     lin = next(l for l in range(n_layers) if mask >> l & 1)
     full = next(l for l in range(n_layers) if not mask >> l & 1)
     desc = lambda l, slot: table + DESC_STRIDE * l + DESC_OFFS + 8 * slot
+    qtypes = lambda l, v, ext=True: lambda b: (u32(b, table + DESC_STRIDE * l + 4, v),
+                                               ext and u32(b, 168, u32(b, 168) | 4))
     return [
         ("truncated to 200 B", E["short"], 200, None),
         ("truncated by 4 KiB", E["trunc"], size - 4096, None),
@@ -67,6 +70,9 @@ def cases(hdr):
         ("im_end id >= vocab", E["tokid"], None, lambda b: u32(b, 184, u32(b, 32))),
         ("unknown layer type", E["ltype"], None, lambda b: u32(b, table + DESC_STRIDE * full, 7)),
         ("DeltaNet Dk 64", E["lin"], None, lambda b: u32(b, 152, 64)),
+        ("Q4_0 slot without EXT_QUANT", E["qtype"], None, qtypes(full, 1 << 4, ext=False)),
+        ("weight type 2 on a slot", E["qtype"], None, qtypes(lin, 2 << 10)),
+        ("weight type on a norm slot", E["qtype"], None, qtypes(full, 1)),
     ]
 
 

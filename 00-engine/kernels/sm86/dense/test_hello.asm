@@ -22,6 +22,9 @@ extern gpu_submit_compute
 extern gpu_wait_u64
 extern gpu_fill_qmd_base
 extern gpu_dma_copy
+%ifdef SASS_SM120
+extern gpu_qmd_to_v5
+%endif
 extern sys_write_str
 extern sys_print_u64
 extern sys_print_hex64
@@ -40,17 +43,18 @@ section .rodata
 msg_banner:      db "=== llm.asm Phase 07: Pure NASM + Hand-Assembled SM86/SM89 SASS (0 libcuda) ===", 10, 0
 msg_initok_sm86: db "[OK] NVRM/UVM + GPFIFO + Compute(0xC7C0 / SM86) + Copy(0xC7B5) online!", 10, 0
 msg_initok_sm89: db "[OK] NVRM/UVM + GPFIFO + Compute(0xC9C0 / SM89) + Copy(0xC7B5) online!", 10, 0
+msg_initok_sm120: db "[OK] NVRM/UVM + GPFIFO + Compute(0xCEC0 / SM120) + Copy(0xCAB5) online!", 10, 0
 msg_initfl:      db "[FAIL] gpu_init failed with step=", 0
 msg_rmstat:      db " rmStatus=", 0
 msg_nl:          db 10, 0
-msg_launch:      db "[..] Launching hand-assembled SASS kernel (256 threads) via QMDv03_00 + BAR0 doorbell...", 10, 0
+msg_launch:      db "[..] Launching hand-assembled SASS kernel (256 threads) via QMD + BAR0 doorbell...", 10, 0
 msg_done:        db "[OK] GPU QMD semaphore signaled! Verifying 256 outputs from GPU VRAM...", 10, 0
 msg_pass:        db "[PASS] ALL 256/256 GPU threads matched exact expected values! out[0]=", 0
 msg_out255:      db " out[255]=", 0
 msg_fail:        db "[FAIL] Mismatch at tid=", 0
 msg_got:         db " got=", 0
 msg_exp:         db " exp=", 0
-msg_dmaok:       db "[PASS] DMA Copy Engine (0xC7B5) VRAM<->Sysmem roundtrip verified!", 10, 0
+msg_dmaok:       db "[PASS] DMA Copy Engine VRAM<->Sysmem roundtrip verified!", 10, 0
 
 ; ============================================================================
 ; Hand-assembled NVIDIA Ampere SM86 (GA102) SASS Kernel!
@@ -78,6 +82,8 @@ sass_hello_kernel:
     S_END_KERNEL
 sass_hello_end:
 %define SASS_HELLO_SIZE (sass_hello_end - sass_hello_kernel)
+
+%define QMD5_OFF        0x500           ; v05 shadow of the v03 QMD at +0x000 (after cbuf0 0x100..0x3ff)
 
 section .text
 global _start
@@ -131,8 +137,12 @@ _start:
     lea     rdi, [rel msg_initok_sm86]
     lea     rax, [rel g_gpu]
     cmp     dword [rax + GPU_COMPUTE_CLASS], ADA_COMPUTE_A
-    jne     .print_initok
+    jne     .not_sm89
     lea     rdi, [rel msg_initok_sm89]
+.not_sm89:
+    cmp     dword [rax + GPU_COMPUTE_CLASS], BLACKWELL_COMPUTE_B
+    jne     .print_initok
+    lea     rdi, [rel msg_initok_sm120]
 .print_initok:
     call    sys_write_str
 
@@ -189,6 +199,16 @@ _start:
     mov     dword [r13 + 26*4], 0x12345678      ; PAYLOAD_LO
     mov     dword [r13 + 27*4], 0xcafebabe      ; PAYLOAD_HI
 
+    mov     r15, r13                            ; r15 = QMD VA to launch
+%ifdef SASS_SM120
+    ; Blackwell: launch the v05_00 translation of the finished v03 QMD
+    mov     rdi, r13
+    lea     rsi, [r13 + QMD5_OFF]
+    xor     edx, edx
+    call    gpu_qmd_to_v5
+    lea     r15, [r13 + QMD5_OFF]
+%endif
+
     ; Build Compute Pushbuffer at r13 + 0x1000
     lea     r8, [r13 + 0x1000]
     xor     ecx, ecx
@@ -200,7 +220,7 @@ _start:
     ; SEND_PCAS_A(qmd_va >> 8)
     mov     dword [r8 + rcx*4], NVM_HDR(1, NVC7C0_SEND_PCAS_A, 1)
     inc     ecx
-    mov     rax, r13
+    mov     rax, r15
     shr     rax, 8
     mov     [r8 + rcx*4], eax
     inc     ecx

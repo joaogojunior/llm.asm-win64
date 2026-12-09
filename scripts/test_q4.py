@@ -12,6 +12,7 @@ For several (M, K) shapes (including K % 128 == 64 tails and odd row splits):
 """
 import argparse
 import os
+import shlex
 import struct
 import subprocess
 import sys
@@ -33,17 +34,19 @@ def quant_x_ref(x):
     return q.reshape(K), xs
 
 
-def run_case(binp, M, K, split, rng, wtype=1, scale=0.02):
+def run_case(cmd, M, K, split, rng, wtype=1, scale=0.02, *, avx1=False, zero_x_block=False):
     w = (rng.standard_normal((M, K)) * scale).astype(np.float32)
     w[:, rng.integers(0, K, 3)] *= 10  # a few outlier columns
     x = rng.standard_normal(K).astype(np.float32)
     x[rng.integers(0, K, 4)] *= 20
+    if zero_x_block:
+        x[:32] = 0
     if wtype == 1:
         wb = ew.quantize_matrix_q4_0_row_split(w)
     else:
         wb = ew.quantize_matrix_q4k_row_split(w)
     inp = struct.pack("<QQQQ", M, K, split, wtype) + x.tobytes() + wb
-    r = subprocess.run([binp], input=inp, capture_output=True, check=True)
+    r = subprocess.run(cmd, input=inp, capture_output=True, check=True, timeout=30)
     o = r.stdout
     n = 0
 
@@ -56,14 +59,16 @@ def run_case(binp, M, K, split, rng, wtype=1, scale=0.02):
     out1 = np.frombuffer(take(4 * M), np.float32)
     out2 = np.frombuffer(take(4 * M), np.float32)
     xs = np.frombuffer(take(K // 8), np.float32)
-    xsum = np.frombuffer(take(K // 8), np.float32)
+    xsum = np.frombuffer(take(K // 8), np.float32) if not avx1 else None
     xq = np.frombuffer(take(K), np.int8)
     dq = np.frombuffer(take(4 * M * K), np.float32).reshape(M, K) if wtype == 1 else None
     assert n == len(o), f"output size {len(o)} != {n}"
 
     xq_ref, xs_ref = quant_x_ref(x)
-    xsum_ref = (xs_ref * xq_ref.reshape(K // 32, 32).astype(np.int32).sum(axis=1).astype(np.float32)).astype(np.float32)
-    ok_xq = np.array_equal(xq, xq_ref) and np.array_equal(xs, xs_ref) and np.array_equal(xsum, xsum_ref)
+    ok_xq = np.array_equal(xq, xq_ref) and np.array_equal(xs, xs_ref)
+    if xsum is not None:
+        xsum_ref = xs_ref * xq_ref.reshape(K // 32, 32).sum(axis=1).astype(np.float32)
+        ok_xq = ok_xq and np.array_equal(xsum, xsum_ref)
     if wtype == 1:
         dq_ref = ew.dequantize_q4_0_rows(wb, M, K)
         ok_dq = np.array_equal(dq, dq_ref)
@@ -92,15 +97,44 @@ def run_case(binp, M, K, split, rng, wtype=1, scale=0.02):
     return ok
 
 
+def check_block_cancellation(cmd):
+    K = 192
+    x = np.ones(K, dtype=np.float32)
+    rows = []
+    for block in (0, 5):  # one block in the four-block loop, one in the tail
+        packed = bytearray(b"\x88" * (K // 2))
+        shift = 4 * (block % 2)
+        for col, code in ((0, -8), (4, 2), (8, 6)):
+            packed[32 * (block // 2) + col] ^= ((code + 8) ^ 8) << shift
+        scales = [0.0] * (K // 32)
+        scales[block] = 0.3
+        rows.append(bytes(packed) + struct.pack(f"<{K // 32}e", *scales))
+    inp = struct.pack("<QQQQ", 2, K, 1, 1) + x.tobytes() + b"".join(rows)
+    out = subprocess.run(cmd, input=inp, capture_output=True, check=True, timeout=30).stdout
+    dots = struct.unpack_from("<4f", out)  # full and split ranges
+    # The three products cancel exactly as integers before scaling by 0.3 in fp16.
+    # Scaling each group of four products first leaves a nonzero fp32 residual.
+    ok = all(dot == 0.0 for dot in dots)
+    print(f"[{'PASS' if ok else 'FAIL'}] Q4_0 exact block cancellation (body and tail): {dots}")
+    return ok
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default="build/test_q4")
+    ap.add_argument("--avx1", action="store_true", help="test the AVX1 build (Q4_0 only)")
+    ap.add_argument("--runner", default="", help="command prefix, e.g. 'qemu-x86_64 -cpu SandyBridge'")
     a = ap.parse_args()
+    cmd = [*shlex.split(a.runner), a.bin]
     rng = np.random.default_rng(1234)
     cases = [(8, 64, 3), (7, 192, 5), (33, 1024, 17), (64, 2048, 1), (61, 3072, 30), (16, 6144, 9), (5, 9728, 2), (3, 16384, 1)]
-    ok = all([run_case(a.bin, M, K, s, rng, 1) for M, K, s in cases])
-    cases_k = [(8, 256, 3), (33, 1024, 17), (64, 2048, 1), (61, 3072, 30), (16, 6144, 9), (5, 9728, 2), (3, 16384, 1)]
-    ok = all([run_case(a.bin, M, K, s, rng, 2) for M, K, s in cases_k]) and ok
+    ok = all([run_case(cmd, M, K, s, rng, avx1=a.avx1) for M, K, s in cases])
+    if not a.avx1:
+        cases_k = [(8, 256, 3), (33, 1024, 17), (64, 2048, 1), (61, 3072, 30), (16, 6144, 9), (5, 9728, 2), (3, 16384, 1)]
+        ok = all([run_case(cmd, M, K, s, rng, 2) for M, K, s in cases_k]) and ok
+    # The fp16 weight scales in this case are subnormal; the first x block is zero.
+    ok = run_case(cmd, 3, 64, 1, rng, scale=2**-20, avx1=a.avx1, zero_x_block=True) and ok
+    ok = check_block_cancellation(cmd) and ok
     print("ALL PASS" if ok else "SOME FAILED")
     sys.exit(0 if ok else 1)
 

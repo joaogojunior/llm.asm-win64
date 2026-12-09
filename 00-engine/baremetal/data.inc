@@ -217,21 +217,7 @@ gsp_reg_tbl_default_end:
 GSP_REG_TBL_BYTES equ gsp_reg_tbl_default_end - gsp_reg_tbl_default
 k_model: db 'Loaded ASML v2 MODEL.DAT',0
 k_firmware: db 'Loaded R610 ELF GSP.DAT',0
-align 4, db 0
-crc_table:
-%assign i 0
-%rep 256
-    %assign v i
-    %rep 8
-        %if v & 1
-            %assign v (v >> 1) ^ 0xedb88320
-        %else
-            %assign v v >> 1
-        %endif
-    %endrep
-    dd v
-    %assign i i+1
-%endrep
+align 8, db 0
 pci_io_guid: dd 0x4cf5b200
     dw 0x68b8,0x4ca5
     db 0x9e,0xec,0xb2,0x3e,0x3f,0x50,0x02,0x9a
@@ -277,7 +263,7 @@ k_m2_exp:   db ` exp=`,0
 ; --- Hand-assembled NVIDIA Ampere SM86 (GA10x) SASS Smoke Kernel ---
 %include "../kernels/sm86/dense/sass_sm86.inc"
 %include "drivers/nvidia_ga10x/pci_ids.inc"
-%include "drivers/net_e1000/pci_ids.inc"
+%include "hal/net_pci_ids.inc"
 %include "net/net_data.inc"
 %include "net/web_ui.inc"
 align 256, db 0
@@ -300,6 +286,8 @@ block_io_guid: dd 0x964e5b21
 k_q35_loading: db `Loading GGUF via UEFI BlockIO: `,0
 k_q35_mib:     db ` MiB `,0
 k_q35_loaded:  db `GGUF v3 loaded into RAM OK!\r\n`,0
+k_q35_ple_load: db `Loading PLE N-gram shard via UEFI BlockIO: `,0
+k_q35_ple_ok:   db `PLE N-gram shard loaded into RAM OK!\r\n`,0
 ; --- llm.asm TUI & nvtop GPU HUD Strings ---
 k_tui_brand:   db `llm.asm`,0
 k_tui_badge:   db `BARE-METAL OS`,0
@@ -361,6 +349,7 @@ k_hud_kvarch:  db `KV   : 10L FP16 + 30L DeltaNet`,0
 k_hud_io:      db `I/O  : 1280x800 GOP + COM1/PS2`,0
 k_tui_foot_l:  db `llm.asm  |  Zero-Linux Bare-Metal RTX 3090 Inference OS`,0
 k_tui_foot_r:  db `/clear /think /stats /net /help /reboot /shutdown`,0
+%include "os/os_data.inc"
 align 256, db 0
 q35_engine_bin:
     incbin "qwen35/build/qwen35_bm.bin"

@@ -10,7 +10,7 @@
 
 %define Q35_SUPER_OFF       0x06800000          ; 104 MiB fixed superblock offset in ISO
 %define Q35_ARENA_PAGES     8192                ; 32 MiB CPU arena mapped at VA 0x400000
-%define Q35_SYSPOOL_PAGES   8192                ; 32 MiB identity-mapped coherent sysmem pool
+%define Q35_SYSPOOL_PAGES   16384               ; 64 MiB identity-mapped coherent sysmem pool
 %define Q35_READ_CHUNK      (16 * 1024 * 1024)  ; 16 MiB BlockIO streaming chunks
 
 ; ----------------------------------------------------------------------------
@@ -120,6 +120,11 @@ load_qwen35_payloads:
     mov [q35_gguf_size],rax
     mov rax,[q35_sb_buf+16]
     mov [q35_gguf_off],rax
+    mov rax,[q35_sb_buf+24]
+    mov [q35_ple_size],rax
+    mov rax,[q35_sb_buf+32]
+    mov [q35_ple_off],rax
+    mov qword [q35_ple_pa],0
 
     say k_q35_loading
     mov rax,[q35_gguf_size]
@@ -137,35 +142,76 @@ load_qwen35_payloads:
     boot_call 40
     checked
 
-    ; Stream GGUF in 16 MiB chunks via BlockIo->ReadBlocks!
-    mov r15,[q35_gguf_pa]               ; dst ptr
-    mov rbx,[q35_gguf_size]             ; remaining bytes
-    mov rax,[q35_gguf_off]
+    ; Stream primary GGUF shard in 16 MiB chunks via BlockIo->ReadBlocks!
+    mov r15,[q35_gguf_pa]
+    mov rbx,[q35_gguf_size]
+    mov rdx,[q35_gguf_off]
+    call .stream_bio_region
+    call nl
+    ; Verify GGUF v3 magic ("GGUF")
+    mov rax,[q35_gguf_pa]
+    cmp dword [rax],0x46554747
+    jne fail
+    say k_q35_loaded
+
+    ; Optional secondary PLE N-gram GGUF shard (Qwen4-35B-A3B 11 GiB RAM table!)
+    cmp qword [q35_ple_size],0
+    je .bio_all_done
+    say k_q35_ple_load
+    mov rax,[q35_ple_size]
+    shr rax,20
+    call print_dec
+    say k_q35_mib
+
+    mov rdx,[q35_ple_size]
+    add rdx,65535
+    shr rdx,12
+    xor edi,edi
+    mov esi,2
+    lea rcx,[q35_ple_pa]
+    boot_call 40
+    checked
+
+    mov r15,[q35_ple_pa]
+    mov rbx,[q35_ple_size]
+    mov rdx,[q35_ple_off]
+    call .stream_bio_region
+    call nl
+    mov rax,[q35_ple_pa]
+    cmp dword [rax],0x46554747
+    jne fail
+    say k_q35_ple_ok
+.bio_all_done:
+    ret
+
+; Stream RBX bytes from ISO byte offset RDX -> RAM R15 using BlockIO R12/R13/R14.
+.stream_bio_region:
+    push rbp
+    mov rbp,rbx                         ; total bytes for progress
+    mov rax,rdx
     xor edx,edx
     div r14                             ; rax = cur LBA
     mov [q35_cur_lba],rax
     mov qword [q35_done_mb],0
-
 .rd_lp:
     test rbx,rbx
     jz .rd_done
     mov rcx,Q35_READ_CHUNK
     cmp rbx,rcx
-    cmovb rcx,rbx                       ; actual remaining chunk
+    cmovb rcx,rbx
     mov [q35_chunk_act],rcx
-    ; Round BufferSize up to BlockSize multiple for BlockIo->ReadBlocks
     lea rax,[rcx+r14-1]
     xor edx,edx
     div r14
     mov [q35_chunk_blks],rax
     mov rcx,rax
-    imul rcx,r14                        ; rcx = aligned BufferSize
+    imul rcx,r14
 
-    mov rdi,r12                         ; This
-    mov esi,[r13+0]                     ; MediaId
-    mov rdx,[q35_cur_lba]               ; LBA
-    mov r8,r15                          ; Buffer
-    mov rax,[r12+24]                    ; ReadBlocks
+    mov rdi,r12
+    mov esi,[r13+0]
+    mov rdx,[q35_cur_lba]
+    mov r8,r15
+    mov rax,[r12+24]
     call efi_call
     checked
 
@@ -175,8 +221,7 @@ load_qwen35_payloads:
     add r15,rax
     sub rbx,rax
 
-    ; Progress update every 512 MiB (or at end)
-    mov rax,[q35_gguf_size]
+    mov rax,rbp
     sub rax,rbx
     shr rax,20
     mov rcx,rax
@@ -187,14 +232,8 @@ load_qwen35_payloads:
     mov al,'.'
     call emit_serial_only
     jmp .rd_lp
-
 .rd_done:
-    call nl
-    ; Verify GGUF v3 magic ("GGUF")
-    mov rax,[q35_gguf_pa]
-    cmp dword [rax],0x46554747
-    jne fail
-    say k_q35_loaded
+    pop rbp
     ret
 
 ; ----------------------------------------------------------------------------
@@ -330,9 +369,15 @@ ga102_run_qwen35:
     rep movsb
     sfence
 
-    ; Zero shared HUD metrics struct
+    ; Zero shared HUD metrics, llm_ops_table, and llm_info_cur
     lea rdi,[q35_hud_metrics]
     xor eax,eax
+    mov ecx,128/8
+    rep stosq
+    lea rdi,[llm_ops_table]
+    mov ecx,8
+    rep stosq
+    lea rdi,[llm_info_cur]
     mov ecx,128/8
     rep stosq
 
@@ -391,6 +436,14 @@ ga102_run_qwen35:
     mov [rbx+192],rax                   ; ENV_NET_ANNOUNCE
     lea rax,[net_stack_init]
     mov [rbx+200],rax                   ; ENV_NET_INIT
+    lea rax,[llm_ops_table]
+    mov [rbx+208],rax                   ; ENV_LLM_OPS
+    lea rax,[os_main_run]
+    mov [rbx+216],rax                   ; ENV_OS_RUN
+    mov rax,[q35_ple_pa]
+    mov [rbx+224],rax                   ; ENV_PLE_BASE (0 if no PLE shard)
+    mov rax,[q35_ple_size]
+    mov [rbx+232],rax                   ; ENV_PLE_SIZE
 
     ; Jump into Qwen3.5 bare-metal engine at VA 0x400000!
     mov rdi,rbx

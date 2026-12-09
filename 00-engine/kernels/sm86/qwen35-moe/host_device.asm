@@ -193,8 +193,8 @@ launch_ex:
     shr rax,32
     or eax,(0x30<<19)
     mov rdx,[target_pool]
-    cmp rdx,[dec_pool]
-    je .cbuf_noinv
+    cmp rdx,[qmd_pool]
+    jne .cbuf_noinv
     or eax,(1<<18)
 .cbuf_noinv:
     mov [rbx+33*4],eax
@@ -377,6 +377,51 @@ run_decode_pool:
     mov rdi,[dec_pool]
     call submit_decode_and_wait
     pop r12
+    pop rbx
+    ret
+
+; Bake pending QMDs in qmd_host into static BAR-mapped pool RDI. Returns RAX = QMD count.
+bake_static_pool:
+    push rbx
+    push r12
+    mov r12,rdi
+    mov rax,[pending]
+    mov rbx,rax
+    dec rbx
+    shl rbx,10
+    add rbx,qmd_host
+    mov dword [rbx+44],QMD_DW11_SYSMEMBAR
+    mov rcx,[ctrl]
+    add rcx,0x2000
+    mov [rbx+96],ecx
+    shr rcx,32
+    or ecx,QMD_REL0_FLAGS_64B
+    mov [rbx+100],ecx
+    mov qword [rbx+104],0
+    mov rdx,rax
+    shl rdx,10
+    mov rdi,r12
+    mov esi,qmd_host
+    push rax
+    call stream_to_gpu
+    pop rax
+    mov qword [pending],0
+    mov byte [dec_inv_all],1
+    pop r12
+    pop rbx
+    ret
+
+; Execute static BAR-mapped pool RDI with QMD count RSI in ONE BAR0 doorbell ring!
+run_static_pool:
+    push rbx
+    inc qword [sequence]
+    lea rbx,[rsi-1]
+    shl rbx,10
+    add rbx,rdi
+    mov rax,[sequence]
+    mov [rbx+104],rax
+    sfence
+    call submit_decode_and_wait
     pop rbx
     ret
 

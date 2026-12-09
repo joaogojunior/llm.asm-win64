@@ -64,10 +64,14 @@ make iso MODEL=/path/to/Qwen3.5-35B-A3B-Q4_K_M.gguf TARGET=nvidia-ga10x OUT=llm-
 In-OS commands inside the `llm.asm` TUI (works simultaneously via PS/2 keyboard / noVNC and COM1 serial):  
 `/clear` (reset KV + DeltaNet) · `/think` (toggle thinking mode) · `/stats` · `/net` (NIC/IP/packet stats) · `/help` · `/shell` · `/reboot` · `/shutdown`
 
-When booted with an Intel `e1000`/`e1000e` NIC (`8086:100E`, `10D3`, `100F`, `1004`), `llm.asm` automatically runs DHCPv4 (falling back to static `192.168.1.250/24`) and exposes port `8080` directly from Ring 0:
-- `GET /` — embedded dark-mode Web Chat UI with live `/health` RTX 3090 telemetry and SSE token streaming
-- `GET /health` — live GPU temperature, P-state, VRAM, context, tok/s, and NIC packet counters
-- `GET /v1/models` & `POST /v1/chat/completions` (`stream: true` SSE and `stream: false` JSON, full CORS)
+With a supported NIC, `llm.asm` runs DHCPv4 (falling back to `192.168.1.250/24`) and exposes port `8080` directly from Ring 0. Intel `e1000`/`e1000e` (`8086:100E`, `10D3`, `100F`, `1004`) are supported. The Realtek PCIe driver targets only `10EC:8168` with MAC XID `0x541` (RTL8168H/RTL8111H); other revisions and USB RTL8156 are not supported by it.
+- `GET /` — embedded Web Chat UI
+- `GET /health` — liveness check
+- `GET /v1/models` and `POST /v1/chat/completions` (JSON or SSE) — protected by the boot bearer token
+
+The listener uses plaintext HTTP. See the [LAN console and API](baremetal/README.md#lan-console-and-api) for authentication and CORS settings.
+
+The Realtek driver reuses platform PHY tuning; it does not load `rtl8168h-2.fw`. Cold-boot link and DHCP on RTL8168H need validation on the target hardware. `make -C baremetal test-net` checks the driver and NIC HAL on Linux/x86-64 using RAM-backed registers and rings, not a real PHY.
 
 ### Option 2: Build & Run Static Linux Binaries (Zero `libc`, Zero `libcuda.so`)
 
@@ -109,6 +113,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 │   ├── drivers/
 │   │   ├── nvidia_ga10x/       # Ampere GA10x driver (PCI SKU table, FWSEC, R610 GSP, GMMU v2, C7C0/C7B5)
 │   │   ├── net_e1000/          # Intel e1000/e1000e bare-metal polling NIC driver (64-bit DMA rings)
+│   │   ├── net_rtl8168h/       # Realtek RTL8168H/RTL8111H polling NIC driver
 │   │   └── template/           # Ready-to-fill contributor skeleton for new GPU families
 │   ├── net/                    # Pure NASM TCP/IPv4 + OpenAI HTTP/1.1 SSE + Embedded Web Chat stack
 │   │   ├── eth_arp.inc         # Ethernet II, ARP responder/cache, calibrated RDTSC clock & poller
@@ -144,7 +149,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 |---|---|---|---|---|---|
 | `nvidia-ga10x` | **RTX 3090 / 3090 Ti / 3080 Ti / 3080 / 3070 Ti / 3070 / 3060 Ti / 3060 / A40 / A4000–A6000** | `sm86` | Verified (RTX 3090) | Verified (RTX 3090) | **Production** |
 | `nvidia-ad10x` | **RTX 4090 / 4080 / 4070 / L40S** | `sm89` | Scaffold ready | Encoding base ready | **Help Wanted (PR #1!)** |
-| `nvidia-gb20x` | **RTX 5090 / 5080** | `sm120` | — | — | **Help Wanted** |
+| `nvidia-gb20x` | **RTX 5090 / 5080** | `sm120` | — | Verified (RTX 5090, `asm-llm-gpu`) | **Bare-metal Help Wanted** |
 | `amd-rdna3` | **RX 7900 XTX / XT (`gfx1100`)** | `rdna3` | — | — | **Help Wanted** |
 | `intel-xe` | **Intel Arc (`Xe-HPG`)** | `xe` | — | — | **Help Wanted** |
 

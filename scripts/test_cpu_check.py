@@ -4,7 +4,7 @@
     make inference [AVX1=1]
     python3 scripts/test_cpu_check.py [build/asm-llm]
 
-Runs `asm-llm -h` under `qemu-x86_64 -cpu <model>`: usage (exit 1) when the
+Runs `asm-llm` without arguments under `qemu-x86_64 -cpu <model>`: usage (exit 1) when the
 CPU has what the build needs, the CPU error (exit 4) when it does not. The
 build mode (default or AVX1=1) is read from the usage banner.
 """
@@ -41,7 +41,7 @@ CPUS = {
 
 
 def run(cpu):
-    return subprocess.run([QEMU, "-cpu", cpu, BINARY, "-h"],
+    return subprocess.run([QEMU, "-cpu", cpu, BINARY],
                           capture_output=True, timeout=30)
 
 

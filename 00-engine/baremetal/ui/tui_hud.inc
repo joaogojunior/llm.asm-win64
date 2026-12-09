@@ -1,50 +1,26 @@
 ; ============================================================================
-; gpu/tui_hud.inc - Pure x86-64 NASM TUI & Live nvtop-Style GPU HUD (1280x800)
+; ui/tui_hud.inc - Theme-Driven Pure x86-64 NASM GOP Primitives & nvtop GPU HUD
 ;
 ; Zero Linux, Zero C, Zero ncurses: direct 32-bit ARGB GOP framebuffer drawing
 ; + live GA102 BAR0 hardware telemetry (Die Temp 0x020460, PGRAPH 0x400700,
 ; PCIe LinkSta ECAM, GDDR6X VRAM accounting, R610 GSP-RM P-state 0x20802068).
-; Included only under -DQWEN35_ENGINE.
+; All colors are read live from `os_theme` in RAM (os/theme.inc)!
 ; ============================================================================
 
-; Color palette (0x00RRGGBB)
-%define TUI_BG_CANVAS       0x00090d14
-%define TUI_BG_PANEL        0x000f1520
-%define TUI_BG_CHAT         0x000d1117
-%define TUI_BG_BAR          0x00131b29
-%define TUI_BG_PLOT         0x000a1019
-%define TUI_BG_TRACK        0x00162032
-%define TUI_BORDER          0x00243247
-%define TUI_GRID            0x00182436
-%define TUI_CYAN            0x0038bdf8
-%define TUI_TEAL            0x0022d3ee
-%define TUI_GREEN           0x0022c55e
-%define TUI_LIME            0x004ade80
-%define TUI_AMBER           0x00f59e0b
-%define TUI_RED             0x00f43f5e
-%define TUI_VIOLET          0x00a78bfa
-%define TUI_TEXT            0x00e6edf3
-%define TUI_MUTED           0x007d8ea3
-%define TUI_DIM             0x00475569
-
 ; GA102 BAR0 & R610 GSP-RM live telemetry constants
-%define NV_THERM_TSENSOR    0x00020460  ; fallback direct BAR0 thermal sensor
-%define NV_PGRAPH_STATUS    0x00400700  ; bit 0  = GR/Compute engine busy
-%define M2_CTRL_PERF_PSTATE 0x20802068  ; NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE (4B)
-%define M2_CTRL_THERM_EXEC2 0x20808513  ; NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2_PHYSICAL (1432B)
-%define THERM_OP_READ_SENS  0x00001500  ; NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPCODE
+%define NV_THERM_TSENSOR    0x00020460
+%define NV_PGRAPH_STATUS    0x00400700
+%define M2_CTRL_PERF_PSTATE 0x20802068
+%define M2_CTRL_THERM_EXEC2 0x20808513
+%define THERM_OP_READ_SENS  0x00001500
 
-; Layout constants (1280 x 800)
-%define CHAT_BOX_X          12
-%define CHAT_BOX_Y          58
-%define CHAT_BOX_W          864
-%define CHAT_BOX_H          704
-%define HUD_X               888
-%define HUD_W               380
-%define HUD_IN_X            900
-%define HUD_IN_W            356
+; Right-Pane HUD Card Geometry (inside Right Pane inner canvas 796..1259 x 92..755)
+%define HUD_X               798
+%define HUD_W               460
+%define HUD_IN_X            810
+%define HUD_IN_W            436
 
-; Shared metrics struct offsets (populated by bm_qwen35_main.asm)
+; Shared metrics struct offsets (populated by active model engine)
 %define HM_CTX_POS          0
 %define HM_CTX_MAX          8
 %define HM_CUR_TPS10        16
@@ -60,7 +36,7 @@
 %define HM_IS_35B           88
 
 ; ----------------------------------------------------------------------------
-; fb_rect(edi=x, esi=y, edx=w, ecx=h, r8d=color)
+; fb_rect(edi=x, esi=y, edx=w, ecx=h, r8d=color) - screen-clamped filled rect
 ; ----------------------------------------------------------------------------
 fb_rect:
     push rbx
@@ -70,14 +46,45 @@ fb_rect:
     jle .done
     test ecx,ecx
     jle .done
+    ; Clamp x/y >= 0 and within [width, height]
+    cmp edi,0
+    jge .x0_ok
+    add edx,edi
+    xor edi,edi
+    test edx,edx
+    jle .done
+.x0_ok:
+    cmp esi,0
+    jge .y0_ok
+    add ecx,esi
+    xor esi,esi
+    test ecx,ecx
+    jle .done
+.y0_ok:
+    mov eax,[width]
+    cmp edi,eax
+    jge .done
+    sub eax,edi
+    cmp edx,eax
+    jle .w_ok
+    mov edx,eax
+.w_ok:
+    mov eax,[height]
+    cmp esi,eax
+    jge .done
+    sub eax,esi
+    cmp ecx,eax
+    jle .h_ok
+    mov ecx,eax
+.h_ok:
     mov r10d,[stride]
     mov eax,esi
     imul rax,r10
     mov ebx,edi
     add rax,rbx
     mov r11,[fb]
-    lea r11,[r11+rax*4]                 ; start pixel ptr
-    shl r10,2                           ; pitch bytes
+    lea r11,[r11+rax*4]
+    shl r10,2
     mov eax,r8d
 .row:
     mov rdi,r11
@@ -103,12 +110,11 @@ fb_box:
     push r13
     push r14
     push r15
-    mov r12d,edi                        ; x
-    mov r13d,esi                        ; y
-    mov r14d,edx                        ; w
-    mov r15d,ecx                        ; h
-    mov ebx,r9d                         ; border_col
-    ; Interior fill
+    mov r12d,edi
+    mov r13d,esi
+    mov r14d,edx
+    mov r15d,ecx
+    mov ebx,r9d
     call fb_rect
     ; Top border
     mov edi,r12d
@@ -146,7 +152,64 @@ fb_box:
     ret
 
 ; ----------------------------------------------------------------------------
+; fb_border_thick(edi=x, esi=y, edx=w, ecx=h, r8d=col, r9d=thickness)
+; Draws an unfilled border of thickness 1 or 2 without touching interior!
+; ----------------------------------------------------------------------------
+fb_border_thick:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12d,edi
+    mov r13d,esi
+    mov r14d,edx
+    mov r15d,ecx
+    mov ebx,r9d
+    push r8
+    ; Top
+    mov edi,r12d
+    mov esi,r13d
+    mov edx,r14d
+    mov ecx,ebx
+    mov r8d,[rsp]
+    call fb_rect
+    ; Bottom
+    mov edi,r12d
+    mov esi,r13d
+    add esi,r15d
+    sub esi,ebx
+    mov edx,r14d
+    mov ecx,ebx
+    mov r8d,[rsp]
+    call fb_rect
+    ; Left
+    mov edi,r12d
+    mov esi,r13d
+    mov edx,ebx
+    mov ecx,r15d
+    mov r8d,[rsp]
+    call fb_rect
+    ; Right
+    mov edi,r12d
+    add edi,r14d
+    sub edi,ebx
+    mov esi,r13d
+    mov edx,ebx
+    mov ecx,r15d
+    mov r8d,[rsp]
+    call fb_rect
+    pop r8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
 ; fb_glyph1x(edi=x, esi=y, al=ch, ecx=fg, r8d=bg)
+; If r8d == 0xFF000000 (transparent bg sentinel), skips background pixels!
 ; ----------------------------------------------------------------------------
 fb_glyph1x:
     push rbx
@@ -158,6 +221,18 @@ fb_glyph1x:
     jb .done
     cmp al,126
     ja .done
+    cmp edi,0
+    jl .done
+    cmp esi,0
+    jl .done
+    mov edx,[width]
+    sub edx,8
+    cmp edi,edx
+    jg .done
+    mov edx,[height]
+    sub edx,8
+    cmp esi,edx
+    jg .done
     movzx ebx,al
     sub ebx,32
     lea r11,[font]
@@ -179,10 +254,14 @@ fb_glyph1x:
     mov edx,8
 .px:
     shr bl,1
-    mov [rax],r8d
     jnc .bg
     mov [rax],ecx
+    jmp .nxt_px
 .bg:
+    cmp r8d,0xff000000
+    je .nxt_px
+    mov [rax],r8d
+.nxt_px:
     add rax,4
     dec edx
     jnz .px
@@ -222,8 +301,38 @@ fb_text1x:
     ret
 
 ; ----------------------------------------------------------------------------
+; fb_text1x_clip(edi=x, esi=y, rdx=zstr, ecx=fg, r8d=bg, r9d=max_x) -> eax=end_x
+; Draws 1x text stopping cleanly before max_x (zero horizontal overflow!).
+; ----------------------------------------------------------------------------
+fb_text1x_clip:
+    push rbx
+    push r12
+    push r13
+    mov r12,rdx
+    mov ebx,edi
+    mov r13d,r9d
+.lp:
+    mov al,[r12]
+    inc r12
+    test al,al
+    jz .done
+    lea edx,[ebx+8]
+    cmp edx,r13d
+    jg .done
+    mov edi,ebx
+    call fb_glyph1x
+    add ebx,8
+    jmp .lp
+.done:
+    mov eax,ebx
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
 ; fb_text2x(edi=x, esi=y, rdx=zstr, ecx=fg, r8d=bg) -> eax=end_x
-; Draws crisp 16x16 bold pixels directly to [fb] (zero serial spam).
+; Supports r8d == 0xFF000000 for transparent background.
 ; ----------------------------------------------------------------------------
 fb_text2x:
     push rbx
@@ -231,11 +340,11 @@ fb_text2x:
     push r13
     push r14
     push r15
-    mov r12,rdx                         ; str
-    mov r13d,edi                        ; x
-    mov r14d,esi                        ; y
+    mov r12,rdx
+    mov r13d,edi
+    mov r14d,esi
     mov r15d,[stride]
-    shl r15,2                           ; pitch bytes
+    shl r15,2
 .ch:
     movzx eax,byte [r12]
     inc r12
@@ -245,6 +354,18 @@ fb_text2x:
     jb .next
     cmp al,126
     ja .next
+    cmp r13d,0
+    jl .next
+    cmp r14d,0
+    jl .done
+    mov edx,[width]
+    sub edx,16
+    cmp r13d,edx
+    jg .done
+    mov edx,[height]
+    sub edx,16
+    cmp r14d,edx
+    jg .done
     sub eax,32
     lea rbx,[font]
     lea rbx,[rbx+rax*8]
@@ -265,14 +386,20 @@ fb_text2x:
     mov edx,8
 .px:
     shr al,1
-    mov r10d,r8d
-    jnc .put
-    mov r10d,ecx
-.put:
-    mov [rsi],r10d
-    mov [rsi+4],r10d
-    mov [r9],r10d
-    mov [r9+4],r10d
+    jnc .bg
+    mov [rsi],ecx
+    mov [rsi+4],ecx
+    mov [r9],ecx
+    mov [r9+4],ecx
+    jmp .np
+.bg:
+    cmp r8d,0xff000000
+    je .np
+    mov [rsi],r8d
+    mov [rsi+4],r8d
+    mov [r9],r8d
+    mov [r9+4],r8d
+.np:
     add rsi,8
     add r9,8
     dec edx
@@ -294,8 +421,7 @@ fb_text2x:
     ret
 
 ; ----------------------------------------------------------------------------
-; tui_fmt_u64(rdi=buf, rsi=val, edx=min_width, cl=pad_ch) -> rax=buf
-; Formats unsigned integer into NUL-terminated buffer with optional left-pad.
+; Formatting helpers (tui_fmt_u64, tui_fmt_s64, tui_fmt_hex16, tui_fmt_fixed1)
 ; ----------------------------------------------------------------------------
 tui_fmt_u64:
     push rbx
@@ -308,7 +434,7 @@ tui_fmt_u64:
     lea r8,[rsp+31]
     mov byte [r8],0
     mov rax,rsi
-    xor r9d,r9d                         ; digit count
+    xor r9d,r9d
     test rax,rax
     jnz .div
     dec r8
@@ -337,7 +463,7 @@ tui_fmt_u64:
 .cp:
     mov rsi,r8
     mov ecx,r9d
-    inc ecx                             ; include NUL
+    inc ecx
     rep movsb
     mov rax,r12
     add rsp,32
@@ -346,9 +472,23 @@ tui_fmt_u64:
     pop rbx
     ret
 
-; ----------------------------------------------------------------------------
-; tui_fmt_hex16(rdi=dst4, eax=u16) - writes 4 uppercase hex digits (no NUL)
-; ----------------------------------------------------------------------------
+tui_fmt_s64:
+    ; rdi=buf, rsi=signed_i64 -> rax=buf
+    test rsi,rsi
+    jns .pos
+    mov byte [rdi],'-'
+    inc rdi
+    neg rsi
+    xor edx,edx
+    mov cl,' '
+    call tui_fmt_u64
+    dec rax
+    ret
+.pos:
+    xor edx,edx
+    mov cl,' '
+    jmp tui_fmt_u64
+
 tui_fmt_hex16:
     push rcx
     push rdx
@@ -370,9 +510,6 @@ tui_fmt_hex16:
     pop rcx
     ret
 
-; ----------------------------------------------------------------------------
-; tui_fmt_fixed1(rdi=buf, rsi=val_x10) -> formats e.g. 2142 as "214.2"
-; ----------------------------------------------------------------------------
 tui_fmt_fixed1:
     push rbx
     push r12
@@ -380,14 +517,13 @@ tui_fmt_fixed1:
     mov rax,rsi
     xor edx,edx
     mov rcx,10
-    div rcx                             ; rax=int, rdx=frac
+    div rcx
     mov rbx,rdx
     mov rdi,r12
     mov rsi,rax
     xor edx,edx
     mov cl,' '
     call tui_fmt_u64
-    ; Find NUL
     mov rdi,r12
 .z:
     cmp byte [rdi],0
@@ -406,7 +542,6 @@ tui_fmt_fixed1:
 
 ; ----------------------------------------------------------------------------
 ; tui_draw_seg_bar(edi=x, esi=y, edx=w, ecx=h, r8d=pct_0_100, r9d=fill_col)
-; Draws sleek nvtop-style segmented LED progress bar.
 ; ----------------------------------------------------------------------------
 tui_draw_seg_bar:
     push rbx
@@ -414,32 +549,29 @@ tui_draw_seg_bar:
     push r13
     push r14
     push r15
-    mov r12d,edi                        ; x
-    mov r13d,esi                        ; y
-    mov r14d,edx                        ; w
-    mov r15d,ecx                        ; h
-    push r8                             ; pct
-    push r9                             ; fill_col
-    ; Outer frame
-    mov r8d,TUI_BG_TRACK
-    mov r9d,TUI_BORDER
+    mov r12d,edi
+    mov r13d,esi
+    mov r14d,edx
+    mov r15d,ecx
+    push r8
+    push r9
+    mov r8d,[os_theme+TH_BG_TRACK]
+    mov r9d,[os_theme+TH_BORDER]
     call fb_box
-    pop r9                              ; fill_col
-    pop r8                              ; pct
+    pop r9
+    pop r8
     cmp r8d,100
     jbe .pct_ok
     mov r8d,100
 .pct_ok:
-    ; Compute filled pixel width inside 2px inner padding
     lea eax,[r14d-4]
     imul eax,r8d
     xor edx,edx
     mov ecx,100
     div ecx
-    mov ebx,eax                         ; filled_px
-    ; Draw 4px wide vertical segments spaced by 2px (stride 6px)
-    xor ecx,ecx                         ; cur_dx
-    lea r14d,[r14d-4]                   ; max_dx
+    mov ebx,eax
+    xor ecx,ecx
+    lea r14d,[r14d-4]
 .seg:
     lea eax,[ecx+4]
     cmp eax,r14d
@@ -453,7 +585,7 @@ tui_draw_seg_bar:
     lea eax,[r15d-4]
     cmp ecx,ebx
     jb .lit
-    mov r8d,0x001b273a
+    mov r8d,[os_theme+TH_GRID]
     jmp .draw
 .lit:
     mov r8d,r9d
@@ -475,7 +607,6 @@ tui_draw_seg_bar:
 ; ----------------------------------------------------------------------------
 ; tui_draw_spark(edi=x, esi=y, edx=w, ecx=h, r8=hist_ptr, r9d=count,
 ;                r10d=bar_col, r11d=cap_col)
-; Draws nvtop-style scrolling bar chart with horizontal gridlines.
 ; ----------------------------------------------------------------------------
 tui_draw_spark:
     push rbx
@@ -485,21 +616,19 @@ tui_draw_spark:
     push r14
     push r15
     sub rsp,40
-    mov [rsp+0],edi                     ; box x
-    mov [rsp+4],esi                     ; box y
-    mov [rsp+8],edx                     ; box w
-    mov [rsp+12],ecx                    ; box h
-    mov [rsp+16],r8                     ; hist_ptr (u8[count], 0..100)
-    mov [rsp+24],r9d                    ; count
-    mov [rsp+28],r10d                   ; bar_col
-    mov [rsp+32],r11d                   ; cap_col
+    mov [rsp+0],edi
+    mov [rsp+4],esi
+    mov [rsp+8],edx
+    mov [rsp+12],ecx
+    mov [rsp+16],r8
+    mov [rsp+24],r9d
+    mov [rsp+28],r10d
+    mov [rsp+32],r11d
 
-    ; Plot background + border
-    mov r8d,TUI_BG_PLOT
-    mov r9d,TUI_BORDER
+    mov r8d,[os_theme+TH_BG_PLOT]
+    mov r9d,[os_theme+TH_BORDER]
     call fb_box
 
-    ; Draw 25%, 50%, 75% faint horizontal gridlines inside plot
     mov ebx,1
 .grid:
     mov eax,[rsp+12]
@@ -514,29 +643,27 @@ tui_draw_spark:
     mov edx,[rsp+8]
     sub edx,4
     mov ecx,1
-    mov r8d,TUI_GRID
+    mov r8d,[os_theme+TH_GRID]
     call fb_rect
     inc ebx
     cmp ebx,4
     jb .grid
 
-    ; Compute per-bar step & width: plot_w = w - 34 (leave 30px left margin for axis)
     mov eax,[rsp+8]
     sub eax,34
     xor edx,edx
     mov ecx,[rsp+24]
-    div ecx                             ; eax = step_px
+    div ecx
     cmp eax,2
     jae .step_ok
     mov eax,2
 .step_ok:
-    mov r14d,eax                        ; step_px
-    lea r15d,[eax-1]                    ; bar_w = step_px - 1 (1px gap)
+    mov r14d,eax
+    lea r15d,[eax-1]
     cmp r15d,1
     jae .bw_ok
     mov r15d,1
 .bw_ok:
-    ; Draw left axis labels ("100"/"50"/"0" for 40-col util, "250"/"125"/"0" for 32-col tok/s)
     mov edi,[rsp+0]
     add edi,4
     mov esi,[rsp+4]
@@ -546,8 +673,8 @@ tui_draw_spark:
     jne .ax_hi
     lea rdx,[k_ax_250]
 .ax_hi:
-    mov ecx,TUI_DIM
-    mov r8d,TUI_BG_PLOT
+    mov ecx,[os_theme+TH_DIM]
+    mov r8d,[os_theme+TH_BG_PLOT]
     call fb_text1x
 
     mov edi,[rsp+0]
@@ -561,8 +688,8 @@ tui_draw_spark:
     jne .ax_mid
     lea rdx,[k_ax_125]
 .ax_mid:
-    mov ecx,TUI_DIM
-    mov r8d,TUI_BG_PLOT
+    mov ecx,[os_theme+TH_DIM]
+    mov r8d,[os_theme+TH_BG_PLOT]
     call fb_text1x
 
     mov edi,[rsp+0]
@@ -571,14 +698,13 @@ tui_draw_spark:
     add esi,[rsp+12]
     sub esi,11
     lea rdx,[k_ax_0]
-    mov ecx,TUI_DIM
-    mov r8d,TUI_BG_PLOT
+    mov ecx,[os_theme+TH_DIM]
+    mov r8d,[os_theme+TH_BG_PLOT]
     call fb_text1x
 
-    ; Draw each column bar from oldest (i=0) to newest (i=count-1)
-    xor r12d,r12d                       ; i = 0
+    xor r12d,r12d
     mov r13d,[rsp+0]
-    add r13d,30                         ; cur_x
+    add r13d,30
 .bar:
     cmp r12d,[rsp+24]
     jae .done
@@ -590,7 +716,6 @@ tui_draw_spark:
 .v_ok:
     test eax,eax
     jz .next_bar
-    ; bar_h = (val * (h - 6)) / 100
     mov ecx,[rsp+12]
     sub ecx,6
     imul eax,ecx
@@ -601,19 +726,16 @@ tui_draw_spark:
     jnz .bh_ok
     mov eax,1
 .bh_ok:
-    mov ebx,eax                         ; bar_h
-    ; top_y = box_y + box_h - 3 - bar_h
+    mov ebx,eax
     mov esi,[rsp+4]
     add esi,[rsp+12]
     sub esi,3
     sub esi,ebx
-    ; Main body
     mov edi,r13d
     mov edx,r15d
     mov ecx,ebx
     mov r8d,[rsp+28]
     call fb_rect
-    ; Bright 2px top cap
     mov edi,r13d
     mov edx,r15d
     mov ecx,2
@@ -636,16 +758,14 @@ tui_draw_spark:
     ret
 
 ; ----------------------------------------------------------------------------
-; tui_probe_hw_info() - Read PCIe LinkSta (Gen/Width) & P-State once at init
+; Hardware Telemetry Probing & Sampling (GA102 BAR0 + R610 GSP-RM)
 ; ----------------------------------------------------------------------------
 tui_probe_hw_info:
     push rbx
     push rcx
-    ; Default fallback Gen3 x16
     mov dword [hud_pcie_gen],3
     mov dword [hud_pcie_width],16
     mov dword [hud_pstate_num],0
-    ; Walk PCIe capability list in ECAM for Cap ID 0x10 (PCI Express)
     mov rbx,[gpu_ecam]
     test rbx,rbx
     jz .no_ecam
@@ -660,19 +780,18 @@ tui_probe_hw_info:
     and ecx,0xfc
     jmp .cap_lp
 .cap_found:
-    movzx eax,word [rbx+rcx+0x12]       ; Link Status Register (LnkSta)
+    movzx eax,word [rbx+rcx+0x12]
     mov edx,eax
-    and edx,0x0f                        ; Current Link Speed (1=Gen1..4=Gen4)
+    and edx,0x0f
     test edx,edx
     jz .no_ecam
     mov [hud_pcie_gen],edx
     shr eax,4
-    and eax,0x3f                        ; Negotiated Link Width (x1..x16)
+    and eax,0x3f
     test eax,eax
     jz .no_ecam
     mov [hud_pcie_width],eax
 .no_ecam:
-    ; Initialize uptime & idle timer anchors from ACPI PM timer
     mov dx,[timer_port]
     test dx,dx
     jz .no_tmr
@@ -685,7 +804,6 @@ tui_probe_hw_info:
     mov qword [hud_wait_busy],0
     mov qword [hud_wait_tot],0
     mov byte [hud_cur_gpu_pct],0
-    ; Zero history buffers
     lea rdi,[hud_gpu_hist]
     xor eax,eax
     mov ecx,40
@@ -693,16 +811,12 @@ tui_probe_hw_info:
     lea rdi,[hud_tps_hist]
     mov ecx,32
     rep stosb
-    ; Query initial P-State & Die Temperature via R610 GSP-RM
     call tui_query_pstate
     call tui_query_temp
     pop rcx
     pop rbx
     ret
 
-; ----------------------------------------------------------------------------
-; tui_query_temp() - Live GPU Die Temp via R610 GSP-RM THERMAL_SYSTEM_EXECUTE_V2_PHYSICAL
-; ----------------------------------------------------------------------------
 tui_query_temp:
     push rbx
     push rdi
@@ -710,19 +824,18 @@ tui_query_temp:
     lea rdi,[m2_params]
     mov ecx,1432
     call m2_zero
-    mov dword [m2_params+0],1           ; clientAPIVersion = 1
-    mov dword [m2_params+4],0           ; clientAPIRevision = 0
-    mov dword [m2_params+8],44          ; sizeof(NV2080_CTRL_THERMAL_SYSTEM_INSTRUCTION)
-    mov dword [m2_params+12],0          ; executeFlags = 0
-    mov dword [m2_params+16],0          ; successfulInstructions = 0
-    mov dword [m2_params+20],1          ; instructionListSize = 1
+    mov dword [m2_params+0],1
+    mov dword [m2_params+4],0
+    mov dword [m2_params+8],44
+    mov dword [m2_params+12],0
+    mov dword [m2_params+16],0
+    mov dword [m2_params+20],1
     mov dword [m2_params+24+8],THERM_OP_READ_SENS
-    mov dword [m2_params+24+12],0       ; sensorIndex = 0 (GPU Die)
-    ; Suppress any error text into chat viewport if firmware rejects control
+    mov dword [m2_params+24+12],0
     mov bl,[draw_enabled]
     mov byte [draw_enabled],0
-    mov edi,[m2_static_sum+24]          ; hInternalClient
-    mov esi,[m2_static_sum+40]          ; hInternalSubdevice
+    mov edi,[m2_static_sum+24]
+    mov esi,[m2_static_sum+40]
     mov edx,M2_CTRL_THERM_EXEC2
     lea rcx,[m2_params]
     mov r8d,1432
@@ -730,11 +843,11 @@ tui_query_temp:
     mov [draw_enabled],bl
     test eax,eax
     jz .done
-    cmp dword [m2_params+24+4],0        ; executed != 0?
+    cmp dword [m2_params+24+4],0
     je .done
-    cmp dword [m2_params+24+0],0        ; result == NV_OK?
+    cmp dword [m2_params+24+0],0
     jne .done
-    mov eax,[m2_params+24+16]           ; s32 reading (C or F24.8)
+    mov eax,[m2_params+24+16]
     test eax,eax
     jle .done
     cmp eax,200
@@ -748,9 +861,6 @@ tui_query_temp:
     pop rbx
     ret
 
-; ----------------------------------------------------------------------------
-; tui_query_pstate() - Calls NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE (0x20802068)
-; ----------------------------------------------------------------------------
 tui_query_pstate:
     push rbx
     mov bl,[draw_enabled]
@@ -774,9 +884,6 @@ tui_query_pstate:
     pop rbx
     ret
 
-; ----------------------------------------------------------------------------
-; tui_tick_uptime() - Accumulate ACPI PM timer (3,579,545 Hz) into hud_uptime_ticks
-; ----------------------------------------------------------------------------
 tui_tick_uptime:
     push rdx
     mov dx,[timer_port]
@@ -793,18 +900,12 @@ tui_tick_uptime:
     pop rdx
     ret
 
-; ----------------------------------------------------------------------------
-; tui_push_gpu_sample() - Samples BAR0 Die Temp (0x020460) + GPU Core Load %
-;                         and pushes into 40-slot rolling nvtop sparkline!
-; ----------------------------------------------------------------------------
 tui_push_gpu_sample:
     push rbx
     push rcx
     push rdx
     push rdi
     push rsi
-
-    ; 1. Update live GA102 die temp directly from BAR0 0x020460
     mov rbx,[gpu_bar0]
     test rbx,rbx
     jz .no_t
@@ -815,7 +916,6 @@ tui_push_gpu_sample:
     shr eax,8
     mov [hud_temp_c],eax
 .no_t:
-    ; 2. Compute GPU load % from accumulated m2_wait_u64 samples (or live PGRAPH bit 0)
     mov rcx,[hud_wait_tot]
     test rcx,rcx
     jz .idle_sample
@@ -838,13 +938,11 @@ tui_push_gpu_sample:
     mov eax,100
 .got_pct:
     mov [hud_cur_gpu_pct],al
-    ; Shift 40-byte history left by 1 and append newest sample at [39]
     lea rdi,[hud_gpu_hist]
     lea rsi,[hud_gpu_hist+1]
     mov ecx,39
     rep movsb
     mov [hud_gpu_hist+39],al
-
     pop rsi
     pop rdi
     pop rdx
@@ -852,10 +950,6 @@ tui_push_gpu_sample:
     pop rbx
     ret
 
-; ----------------------------------------------------------------------------
-; tui_push_tps_sample(edi=tps_x10) - Pushes throughput into 32-slot sparkline
-; Scales 0..250.0 tok/s -> 0..100% height!
-; ----------------------------------------------------------------------------
 tui_push_tps_sample:
     push rcx
     push rdx
@@ -864,7 +958,7 @@ tui_push_tps_sample:
     mov eax,edi
     imul eax,100
     xor edx,edx
-    mov ecx,2500                        ; 250.0 tok/s = 100% chart height
+    mov ecx,2500
     div ecx
     cmp eax,100
     jbe .ok
@@ -884,171 +978,75 @@ tui_push_tps_sample:
     ret
 
 ; ----------------------------------------------------------------------------
-; tui_draw_chrome() - Draws full 1280x800 llm.asm chrome: header, chat frame,
-;                     HUD cards, bottom status bar, and sets clipped chat VP!
+; tui_draw_hud_cards() - Draws the 5 static nvtop card frames inside Right Pane
+; Called by wm_render_right_pane when wm_right_mode == WM_MODE_HUD!
 ; ----------------------------------------------------------------------------
-tui_draw_chrome:
+tui_draw_hud_cards:
     push rbx
     push r12
-    push r13
-
-    mov byte [tui_active],1
-    call tui_probe_hw_info
-
-    ; 1. Fill full 1280x800 canvas with deep obsidian #090d14
-    xor edi,edi
-    xor esi,esi
-    mov edx,[width]
-    mov ecx,[height]
-    mov r8d,TUI_BG_CANVAS
+    ; Clear Right Pane inner canvas
+    mov edi,796
+    mov esi,92
+    mov edx,464
+    mov ecx,664
+    mov r8d,[os_theme+TH_BG_CANVAS]
     call fb_rect
 
-    ; 2. Top Header Bar (0..1279, y=0..47) + 2px glowing cyan underline (y=48..49)
-    xor edi,edi
-    xor esi,esi
-    mov edx,[width]
-    mov ecx,48
-    mov r8d,TUI_BG_BAR
-    call fb_rect
-    xor edi,edi
-    mov esi,48
-    mov edx,[width]
-    mov ecx,2
-    mov r8d,TUI_CYAN
-    call fb_rect
-
-    ; Brand title: "llm.asm" in bold 2x electric cyan!
-    mov edi,18
-    mov esi,16
-    lea rdx,[k_tui_brand]
-    mov ecx,TUI_CYAN
-    mov r8d,TUI_BG_BAR
-    call fb_text2x
-
-    ; Pill badge [BARE-METAL OS]
-    mov edi,142
-    mov esi,14
-    mov edx,120
-    mov ecx,20
-    mov r8d,0x001a2639
-    mov r9d,TUI_CYAN
-    call fb_box
-    mov edi,150
-    mov esi,20
-    lea rdx,[k_tui_badge]
-    mov ecx,TUI_TEAL
-    mov r8d,0x001a2639
-    call fb_text1x
-
-    ; Header model subtitle (select 3.5-35B / 3.6-35B / 0.8B from hud_metrics)
-    mov edi,278
-    mov esi,12
-    mov eax,[q35_hud_metrics+HM_IS_35B]
-    lea rdx,[k_tui_m08b]
-    cmp eax,1
-    je .hdr_35
-    cmp eax,2
-    jne .hdr_m
-    lea rdx,[k_tui_m36b]
-    jmp .hdr_m
-.hdr_35:
-    lea rdx,[k_tui_m35b]
-.hdr_m:
-    mov ecx,TUI_TEXT
-    mov r8d,TUI_BG_BAR
-    call fb_text1x
-
-    mov edi,278
-    mov esi,28
-    lea rdx,[k_tui_sub]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_BAR
-    call fb_text1x
-
-    ; 3. Left Pane: Framed Chat Terminal (x=12..875, y=58..761)
-    mov edi,CHAT_BOX_X
-    mov esi,CHAT_BOX_Y
-    mov edx,CHAT_BOX_W
-    mov ecx,CHAT_BOX_H
-    mov r8d,TUI_BG_CHAT
-    mov r9d,TUI_BORDER
-    call fb_box
-
-    ; Left pane top-left title chip embedded on border
-    mov edi,26
-    mov esi,54
-    mov eax,[q35_hud_metrics+HM_IS_35B]
-    lea rdx,[k_tui_chat08]
-    cmp eax,1
-    je .ch_35
-    cmp eax,2
-    jne .ch_t
-    lea rdx,[k_tui_chat36]
-    jmp .ch_t
-.ch_35:
-    lea rdx,[k_tui_chat35]
-.ch_t:
-    mov ecx,TUI_CYAN
-    mov r8d,TUI_BG_CANVAS
-    call fb_text1x
-
-    ; 4. Static HUD Card Frames (Right Pane x=888..1267)
-    ; Card 1: GPU HARDWARE (y=58..167, h=110) — dynamic SKU from HAL gpu_pci_id_table!
+    ; Card 1: GPU HARDWARE (y=98..197, h=100)
     mov edi,HUD_X
-    mov esi,58
+    mov esi,98
     mov edx,HUD_W
-    mov ecx,110
-    mov r8d,TUI_BG_PANEL
-    mov r9d,TUI_BORDER
+    mov ecx,100
+    mov r8d,[os_theme+TH_BG_PANEL]
+    mov r9d,[os_theme+TH_BORDER]
     call fb_box
-    mov edi,902
-    mov esi,54
+    mov edi,812
+    mov esi,94
     mov rdx,[gpu_name_ptr]
     test rdx,rdx
     jnz .c1_nm
     lea rdx,[k_hud_c1]
 .c1_nm:
-    mov ecx,TUI_CYAN
-    mov r8d,TUI_BG_CANVAS
+    mov ecx,[os_theme+TH_ACCENT]
+    mov r8d,[os_theme+TH_BG_CANVAS]
     call fb_text1x
 
-    ; Static hardware lines in Card 1
+    ; Card 1 static hardware lines
     mov edi,HUD_IN_X
-    mov esi,74
+    mov esi,112
     lea rdx,[k_hud_pcie]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    ; Dynamic PCIe Gen & Width
     lea rdi,[hud_str_buf]
     mov esi,[hud_pcie_gen]
     xor edx,edx
     mov cl,' '
     call tui_fmt_u64
-    mov edi,988
-    mov esi,74
+    mov edi,898
+    mov esi,112
     lea rdx,[hud_str_buf]
-    mov ecx,TUI_TEXT
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_TEXT]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    mov edi,996
-    mov esi,74
+    mov edi,906
+    mov esi,112
     lea rdx,[k_hud_x]
-    mov ecx,TUI_TEXT
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_TEXT]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
     lea rdi,[hud_str_buf]
     mov esi,[hud_pcie_width]
     xor edx,edx
     mov cl,' '
     call tui_fmt_u64
-    mov edi,1012
-    mov esi,74
+    mov edi,922
+    mov esi,112
     lea rdx,[hud_str_buf]
-    mov ecx,TUI_TEXT
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_TEXT]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    ; Dynamic PCI ID "ID: VVVV:DDDD" from [gpu_pci_id]
+
     mov dword [hud_str_buf+0],'ID: '
     mov eax,[gpu_pci_id]
     lea rdi,[hud_str_buf+4]
@@ -1059,359 +1057,221 @@ tui_draw_chrome:
     lea rdi,[hud_str_buf+9]
     call tui_fmt_hex16
     mov byte [hud_str_buf+13],0
-    mov edi,1044
-    mov esi,74
+    mov edi,964
+    mov esi,112
     lea rdx,[hud_str_buf]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
     mov edi,HUD_IN_X
-    mov esi,92
+    mov esi,128
     mov rdx,[gpu_arch_ptr]
     test rdx,rdx
     jnz .c1_ar
     lea rdx,[k_hud_arch]
 .c1_ar:
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    ; Card 2: GPU COMPUTE UTIL (y=178..349, h=172)
+    ; Card 2: GPU COMPUTE UTIL (y=205..364, h=160)
     mov edi,HUD_X
-    mov esi,178
+    mov esi,205
     mov edx,HUD_W
-    mov ecx,172
-    mov r8d,TUI_BG_PANEL
-    mov r9d,TUI_BORDER
+    mov ecx,160
+    mov r8d,[os_theme+TH_BG_PANEL]
+    mov r9d,[os_theme+TH_BORDER]
     call fb_box
-    mov edi,902
-    mov esi,174
+    mov edi,812
+    mov esi,201
     lea rdx,[k_hud_c2]
-    mov ecx,TUI_LIME
-    mov r8d,TUI_BG_CANVAS
+    mov ecx,[os_theme+TH_LIME]
+    mov r8d,[os_theme+TH_BG_CANVAS]
     call fb_text1x
 
-    ; Card 3: GDDR6X MEMORY (y=360..483, h=124)
+    ; Card 3: GDDR6X MEMORY (y=372..487, h=116)
     mov edi,HUD_X
-    mov esi,360
+    mov esi,372
     mov edx,HUD_W
-    mov ecx,124
-    mov r8d,TUI_BG_PANEL
-    mov r9d,TUI_BORDER
+    mov ecx,116
+    mov r8d,[os_theme+TH_BG_PANEL]
+    mov r9d,[os_theme+TH_BORDER]
     call fb_box
-    mov edi,902
-    mov esi,356
+    mov edi,812
+    mov esi,368
     lea rdx,[k_hud_c3]
-    mov ecx,TUI_VIOLET
-    mov r8d,TUI_BG_CANVAS
+    mov ecx,[os_theme+TH_VIOLET]
+    mov r8d,[os_theme+TH_BG_CANVAS]
     call fb_text1x
 
-    ; Card 4: INFERENCE & CONTEXT (y=494..657, h=164)
+    ; Card 4: INFERENCE & CONTEXT (y=495..652, h=158)
     mov edi,HUD_X
-    mov esi,494
+    mov esi,495
     mov edx,HUD_W
-    mov ecx,164
-    mov r8d,TUI_BG_PANEL
-    mov r9d,TUI_BORDER
+    mov ecx,158
+    mov r8d,[os_theme+TH_BG_PANEL]
+    mov r9d,[os_theme+TH_BORDER]
     call fb_box
-    mov edi,902
-    mov esi,490
+    mov edi,812
+    mov esi,491
     lea rdx,[k_hud_c4]
-    mov ecx,TUI_AMBER
-    mov r8d,TUI_BG_CANVAS
+    mov ecx,[os_theme+TH_AMBER]
+    mov r8d,[os_theme+TH_BG_CANVAS]
     call fb_text1x
 
-    ; Card 5: RING-0 RUNTIME (y=668..761, h=94)
+    ; Card 5: RING-0 RUNTIME (y=660..751, h=92)
     mov edi,HUD_X
-    mov esi,668
+    mov esi,660
     mov edx,HUD_W
-    mov ecx,94
-    mov r8d,TUI_BG_PANEL
-    mov r9d,TUI_BORDER
+    mov ecx,92
+    mov r8d,[os_theme+TH_BG_PANEL]
+    mov r9d,[os_theme+TH_BORDER]
     call fb_box
-    mov edi,902
-    mov esi,664
+    mov edi,812
+    mov esi,656
     lea rdx,[k_hud_c5]
-    mov ecx,TUI_TEAL
-    mov r8d,TUI_BG_CANVAS
+    mov ecx,[os_theme+TH_TEAL]
+    mov r8d,[os_theme+TH_BG_CANVAS]
     call fb_text1x
 
     mov edi,HUD_IN_X
-    mov esi,682
+    mov esi,674
     lea rdx,[k_hud_host]
-    mov ecx,TUI_TEXT
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_TEXT]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-
     mov edi,HUD_IN_X
-    mov esi,712
+    mov esi,704
     lea rdx,[k_hud_kvarch]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-
     mov edi,HUD_IN_X
-    mov esi,727
+    mov esi,719
     lea rdx,[k_hud_io]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    ; 5. Bottom Status Bar (y=772..799)
-    xor edi,edi
-    mov esi,772
-    mov edx,[width]
-    mov ecx,28
-    mov r8d,TUI_BG_BAR
-    call fb_rect
-    xor edi,edi
-    mov esi,772
-    mov edx,[width]
-    mov ecx,1
-    mov r8d,TUI_BORDER
-    call fb_rect
-
-    mov edi,16
-    mov esi,782
-    lea rdx,[k_tui_foot_l]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_BAR
-    call fb_text1x
-
-    mov edi,856
-    mov esi,782
-    lea rdx,[k_tui_foot_r]
-    mov ecx,TUI_CYAN
-    mov r8d,TUI_BG_BAR
-    call fb_text1x
-
-    ; 6. Configure clipped 2x scrolling viewport inside Left Chat Pane!
-    mov byte [font_scale],2
-    mov dword [background],TUI_BG_CHAT
-    mov dword [foreground],TUI_TEXT
-    mov dword [vp_x0],24
-    mov dword [vp_x1],856
-    mov dword [scroll_top],74
-    mov dword [vp_y1],754
-    mov dword [cursor_x],24
-    mov dword [cursor_y],74
-
-    ; Initial live telemetry draw!
-    xor edi,edi
-    call tui_hud_refresh
-
-    pop r13
     pop r12
     pop rbx
     ret
 
 ; ----------------------------------------------------------------------------
-; tui_clear_chat() - Clears ONLY the left chat viewport (keeps chrome + HUD!)
+; tui_hud_refresh_cards() - Redraws dynamic metrics inside Right-Pane HUD cards
+; (Only called when wm_right_mode == WM_MODE_HUD!)
 ; ----------------------------------------------------------------------------
-tui_clear_chat:
-    push rbx
-    mov edi,20
-    mov esi,70
-    mov edx,848
-    mov ecx,686
-    mov r8d,TUI_BG_CHAT
-    call fb_rect
-    mov byte [font_scale],2
-    mov dword [background],TUI_BG_CHAT
-    mov dword [foreground],TUI_TEXT
-    mov dword [cursor_x],24
-    mov dword [cursor_y],74
-    xor edi,edi
-    call tui_hud_refresh
-    pop rbx
-    ret
-
-; ----------------------------------------------------------------------------
-; tui_hud_refresh(edi=flags: bit0=query_pstate, bit1=push_tps_hist)
-; Redraws all live dynamic HUD cards + status pill (zero flicker, no chat touch)
-; ----------------------------------------------------------------------------
-tui_hud_refresh:
+tui_hud_refresh_cards:
     push rbx
     push rbp
     push r12
     push r13
     push r14
     push r15
-    mov r12d,edi                        ; flags
 
-    cmp byte [tui_active],0
-    je .ret
-    cmp byte [draw_enabled],0
-    je .ret
-
-    call tui_tick_uptime
-    call tui_push_gpu_sample
-
-    test r12d,1
-    jz .no_ps
-    call tui_query_pstate
-    call tui_query_temp
-.no_ps:
-    test r12d,2
-    jz .no_tps
-    mov edi,[q35_hud_metrics+HM_CUR_TPS10]
-    call tui_push_tps_sample
-.no_tps:
-
-    ; === A. Header Status Pill (x=1108..1264, y=12..36) ===
-    mov eax,[q35_hud_metrics+HM_INFERRING]
-    mov ebx,TUI_GREEN
-    lea r13,[k_st_online]
-    cmp eax,1
-    jne .chk_dec
-    mov ebx,TUI_CYAN
-    lea r13,[k_st_prefill]
-    jmp .draw_pill
-.chk_dec:
-    cmp eax,2
-    jne .draw_pill
-    mov ebx,TUI_AMBER
-    lea r13,[k_st_decode]
-.draw_pill:
-    mov edi,1108
-    mov esi,12
-    mov edx,156
-    mov ecx,24
-    mov r8d,0x00172133
-    mov r9d,ebx
-    call fb_box
-    ; Indicator square
-    mov edi,1120
-    mov esi,20
-    mov edx,8
-    mov ecx,8
-    mov r8d,ebx
-    call fb_rect
-    mov edi,1136
-    mov esi,20
-    mov rdx,r13
-    mov ecx,ebx
-    mov r8d,0x00172133
-    call fb_text1x
-
-    ; === B. Left Chat Top-Right Mode Chip (64K CTX | THINK:OFF/ON) ===
-    mov edi,688
-    mov esi,54
-    lea rdx,[k_chip_th_off]
-    mov ecx,TUI_MUTED
-    cmp dword [q35_hud_metrics+HM_THINK_ON],0
-    je .chip_go
-    lea rdx,[k_chip_th_on]
-    mov ecx,TUI_AMBER
-.chip_go:
-    mov r8d,TUI_BG_CANVAS
-    call fb_text1x
-
-    ; === C. Card 1 Dynamic: P-State & Die Temperature (GA102 BAR0 0x020460) ===
+    ; === Card 1: P-State & Die Temp ===
     mov edi,HUD_IN_X
-    mov esi,110
+    mov esi,146
     lea rdx,[k_hud_pstat]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
     lea rdi,[hud_str_buf]
     mov esi,[hud_pstate_num]
     xor edx,edx
     mov cl,' '
     call tui_fmt_u64
-    mov edi,964
-    mov esi,110
+    mov edi,874
+    mov esi,146
     lea rdx,[hud_str_buf]
-    mov ecx,TUI_LIME
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_LIME]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    mov edi,988
-    mov esi,110
+    mov edi,898
+    mov esi,146
     mov rdx,[gpu_tdp_ptr]
     test rdx,rdx
     jnz .c1_tdp
     lea rdx,[k_hud_boost]
 .c1_tdp:
-    mov ecx,TUI_CYAN
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_ACCENT]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    ; Temperature label + live value + thermal bar
     mov edi,HUD_IN_X
-    mov esi,134
+    mov esi,168
     lea rdx,[k_hud_temp]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
     mov eax,[hud_temp_c]
-    mov ebx,TUI_GREEN
+    mov ebx,[os_theme+TH_GREEN]
     cmp eax,58
     jb .tc_ok
-    mov ebx,TUI_AMBER
+    mov ebx,[os_theme+TH_AMBER]
     cmp eax,75
     jb .tc_ok
-    mov ebx,TUI_RED
+    mov ebx,[os_theme+TH_RED]
 .tc_ok:
     lea rdi,[hud_str_buf]
     mov esi,eax
     mov edx,2
     mov cl,' '
     call tui_fmt_u64
-    mov edi,956
-    mov esi,134
+    mov edi,866
+    mov esi,168
     lea rdx,[hud_str_buf]
     mov ecx,ebx
-    mov r8d,TUI_BG_PANEL
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    mov edi,976
-    mov esi,134
+    mov edi,886
+    mov esi,168
     lea rdx,[k_hud_degc]
     mov ecx,ebx
-    mov r8d,TUI_BG_PANEL
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    ; Thermal progress bar (0..95C)
     mov eax,[hud_temp_c]
     imul eax,100
     xor edx,edx
     mov ecx,95
     div ecx
     mov r8d,eax
-    mov edi,1004
-    mov esi,132
-    mov edx,216
+    mov edi,914
+    mov esi,166
+    mov edx,296
     mov ecx,12
     mov r9d,ebx
     call tui_draw_seg_bar
-    mov edi,1226
-    mov esi,134
+    mov edi,1216
+    mov esi,168
     lea rdx,[k_hud_95c]
-    mov ecx,TUI_DIM
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_DIM]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    ; === D. Card 2 Dynamic: GPU Core Util % Bar + 40-Sample nvtop Sparkline ===
+    ; === Card 2: GPU Core Util + 40-Sample Sparkline ===
     mov edi,HUD_IN_X
-    mov esi,194
+    mov esi,221
     lea rdx,[k_hud_core]
-    mov ecx,TUI_TEXT
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_TEXT]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
     movzx eax,byte [hud_cur_gpu_pct]
-    mov ebx,TUI_GREEN
+    mov ebx,[os_theme+TH_GREEN]
     cmp eax,50
     jb .gc_ok
-    mov ebx,TUI_CYAN
+    mov ebx,[os_theme+TH_ACCENT]
     cmp eax,85
     jb .gc_ok
-    mov ebx,TUI_AMBER
+    mov ebx,[os_theme+TH_AMBER]
 .gc_ok:
-    mov edi,946
-    mov esi,192
-    mov edx,262
+    mov edi,856
+    mov esi,219
+    mov edx,342
     mov ecx,13
     mov r8d,eax
     mov r9d,ebx
@@ -1422,74 +1282,78 @@ tui_hud_refresh:
     mov edx,3
     mov cl,' '
     call tui_fmt_u64
-    mov edi,1214
-    mov esi,194
+    mov edi,1204
+    mov esi,221
     lea rdx,[hud_str_buf]
     mov ecx,ebx
-    mov r8d,TUI_BG_PANEL
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    mov edi,1240
-    mov esi,194
+    mov edi,1230
+    mov esi,221
     lea rdx,[k_hud_pct]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    ; 40-sample live sparkline chart
     mov edi,HUD_IN_X
-    mov esi,214
+    mov esi,239
     mov edx,HUD_IN_W
-    mov ecx,106
+    mov ecx,100
     lea r8,[hud_gpu_hist]
     mov r9d,40
-    mov r10d,0x00125b78
-    mov r11d,TUI_CYAN
+    mov r10d,[os_theme+TH_SPARK_BODY]
+    mov r11d,[os_theme+TH_ACCENT]
     call tui_draw_spark
 
-    ; Card 2 footer status
     mov edi,HUD_IN_X
-    mov esi,328
+    mov esi,346
     lea rdx,[k_hud_gr_idle]
-    mov ecx,TUI_MUTED
+    mov ecx,[os_theme+TH_MUTED]
     cmp dword [q35_hud_metrics+HM_INFERRING],0
     je .gr_ft
     lea rdx,[k_hud_gr_busy]
-    mov ecx,TUI_LIME
+    mov ecx,[os_theme+TH_LIME]
 .gr_ft:
-    mov r8d,TUI_BG_PANEL
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    ; === E. Card 3 Dynamic: GDDR6X VRAM Used/Total + Stacked Breakdown ===
+    ; === Card 3: GDDR6X VRAM ===
     mov r13,[m1_usable_fb]
-    shr r13,20                          ; r13 = total MiB (24576)
+    shr r13,20
+    test r13,r13
+    jnz .vr_nz
+    mov r13,24576
+.vr_nz:
     mov r14,[m2_vram_limit]
     sub r14,[m2_vram_cur]
-    shr r14,20                          ; r14 = free MiB
+    shr r14,20
     mov r15,r13
-    sub r15,r14                         ; r15 = used MiB (alloc + GSP WPR2)
-    ; pct = used * 100 / total
+    sub r15,r14
+    jns .vr_ok
+    xor r15d,r15d
+.vr_ok:
     mov rax,r15
     imul rax,100
     xor edx,edx
     div r13
-    mov ebx,eax                         ; vram_pct
+    mov ebx,eax
 
     mov edi,HUD_IN_X
-    mov esi,376
+    mov esi,386
     lea rdx,[k_hud_vram]
-    mov ecx,TUI_TEXT
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_TEXT]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    mov r9d,TUI_VIOLET
+    mov r9d,[os_theme+TH_VIOLET]
     cmp ebx,92
     jb .vc_ok
-    mov r9d,TUI_AMBER
+    mov r9d,[os_theme+TH_AMBER]
 .vc_ok:
     push r9
-    mov edi,946
-    mov esi,374
-    mov edx,262
+    mov edi,856
+    mov esi,384
+    mov edx,342
     mov ecx,13
     mov r8d,ebx
     call tui_draw_seg_bar
@@ -1500,240 +1364,228 @@ tui_hud_refresh:
     mov edx,3
     mov cl,' '
     call tui_fmt_u64
-    mov edi,1214
-    mov esi,376
+    mov edi,1204
+    mov esi,386
     lea rdx,[hud_str_buf]
     mov ecx,r9d
-    mov r8d,TUI_BG_PANEL
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    mov edi,1240
-    mov esi,376
+    mov edi,1230
+    mov esi,386
     lea rdx,[k_hud_pct]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    ; USED : XXXXX / 24576 MiB
     mov edi,HUD_IN_X
-    mov esi,398
+    mov esi,406
     lea rdx,[k_hud_used]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
     lea rdi,[hud_str_buf]
     mov rsi,r15
     mov edx,5
     mov cl,' '
     call tui_fmt_u64
-    mov edi,956
-    mov esi,398
+    mov edi,866
+    mov esi,406
     lea rdx,[hud_str_buf]
-    mov ecx,TUI_TEXT
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_TEXT]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    mov edi,1000
-    mov esi,398
+    mov edi,910
+    mov esi,406
     lea rdx,[k_hud_slash]
-    mov ecx,TUI_DIM
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_DIM]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
     lea rdi,[hud_str_buf]
     mov rsi,r13
     mov edx,5
     mov cl,' '
     call tui_fmt_u64
-    mov edi,1016
-    mov esi,398
+    mov edi,926
+    mov esi,406
     lea rdx,[hud_str_buf]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    mov edi,1064
-    mov esi,398
+    mov edi,974
+    mov esi,406
     lea rdx,[k_hud_mib]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    ; FREE :  XXXX MiB (2M HUGE)
     mov edi,HUD_IN_X
-    mov esi,416
+    mov esi,422
     lea rdx,[k_hud_free]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
     lea rdi,[hud_str_buf]
     mov rsi,r14
     mov edx,5
     mov cl,' '
     call tui_fmt_u64
-    mov edi,956
-    mov esi,416
+    mov edi,866
+    mov esi,422
     lea rdx,[hud_str_buf]
-    mov ecx,TUI_LIME
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_LIME]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    mov edi,1004
-    mov esi,416
+    mov edi,914
+    mov esi,422
     lea rdx,[k_hud_huge]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    ; Stacked VRAM composition bar (x=900, y=434, w=356, h=10):
-    ; [Weights=CYAN] [IMMA+Acts=VIOLET] [KV64K=AMBER] [GSP/Free=DARK]
+    ; Stacked VRAM composition bar (w=436, inner=434)
     mov edi,HUD_IN_X
-    mov esi,434
+    mov esi,438
     mov edx,HUD_IN_W
     mov ecx,10
-    mov r8d,TUI_BG_TRACK
-    mov r9d,TUI_BORDER
+    mov r8d,[os_theme+TH_BG_TRACK]
+    mov r9d,[os_theme+TH_BORDER]
     call fb_box
 
-    mov rbp,HUD_IN_X+1                  ; cur_x inside stacked bar
-    ; 1. Weights slice
+    mov ebp,HUD_IN_X+1
     mov rax,[q35_hud_metrics+HM_WTS_MB]
-    imul rax,354
-    xor edx,edx
-    div r13
-    mov r14d,eax                        ; wts_px
-    mov edi,ebp
-    mov esi,435
-    mov edx,r14d
-    mov ecx,8
-    mov r8d,TUI_CYAN
-    call fb_rect
-    add ebp,r14d
-
-    ; 2. KV cache slice
-    mov rax,[q35_hud_metrics+HM_KV_MB]
-    imul rax,354
+    imul rax,434
     xor edx,edx
     div r13
     mov r14d,eax
     mov edi,ebp
-    mov esi,435
+    mov esi,439
     mov edx,r14d
     mov ecx,8
-    mov r8d,TUI_AMBER
+    mov r8d,[os_theme+TH_ACCENT]
     call fb_rect
     add ebp,r14d
 
-    ; 3. IMMA + Activations + GSP remainder up to total used_px
+    mov rax,[q35_hud_metrics+HM_KV_MB]
+    imul rax,434
+    xor edx,edx
+    div r13
+    mov r14d,eax
+    mov edi,ebp
+    mov esi,439
+    mov edx,r14d
+    mov ecx,8
+    mov r8d,[os_theme+TH_AMBER]
+    call fb_rect
+    add ebp,r14d
+
     mov rax,r15
-    imul rax,354
+    imul rax,434
     xor edx,edx
     div r13
     add eax,HUD_IN_X+1
     sub eax,ebp
     jle .leg
     mov edi,ebp
-    mov esi,435
+    mov esi,439
     mov edx,eax
     mov ecx,8
-    mov r8d,TUI_VIOLET
+    mov r8d,[os_theme+TH_VIOLET]
     call fb_rect
 .leg:
-    ; Stacked bar legend (y=456)
-    mov edi,900
-    mov esi,457
+    mov edi,810
+    mov esi,459
     mov edx,6
     mov ecx,6
-    mov r8d,TUI_CYAN
+    mov r8d,[os_theme+TH_ACCENT]
     call fb_rect
-    mov edi,910
-    mov esi,456
+    mov edi,820
+    mov esi,458
     lea rdx,[k_leg_wts]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    mov edi,990
-    mov esi,457
+    mov edi,920
+    mov esi,459
     mov edx,6
     mov ecx,6
-    mov r8d,TUI_AMBER
+    mov r8d,[os_theme+TH_AMBER]
     call fb_rect
-    mov edi,1000
-    mov esi,456
+    mov edi,930
+    mov esi,458
     lea rdx,[k_leg_kv]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    mov edi,1084
-    mov esi,457
+    mov edi,1030
+    mov esi,459
     mov edx,6
     mov ecx,6
-    mov r8d,TUI_VIOLET
+    mov r8d,[os_theme+TH_VIOLET]
     call fb_rect
-    mov edi,1094
-    mov esi,456
+    mov edi,1040
+    mov esi,458
     lea rdx,[k_leg_imma]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    ; === F. Card 4 Dynamic: BIG 2x tok/s + Sparkline + 64K Context Bar ===
-    ; Clear big speed area first so shorter numbers never leave ghost digits
+    ; === Card 4: BIG 2x tok/s + Sparkline + 64K Context ===
     mov edi,HUD_IN_X
-    mov esi,506
+    mov esi,505
     mov edx,HUD_IN_W
     mov ecx,24
-    mov r8d,TUI_BG_PANEL
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_rect
 
     lea rdi,[hud_str_buf]
     mov rsi,[q35_hud_metrics+HM_CUR_TPS10]
     call tui_fmt_fixed1
-    mov edi,902
-    mov esi,508
+    mov edi,812
+    mov esi,507
     lea rdx,[hud_str_buf]
-    mov ecx,TUI_LIME
+    mov ecx,[os_theme+TH_LIME]
     cmp qword [q35_hud_metrics+HM_CUR_TPS10],0
     jne .sp_col
-    mov ecx,TUI_MUTED
+    mov ecx,[os_theme+TH_MUTED]
 .sp_col:
-    mov r8d,TUI_BG_PANEL
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text2x
-    ; "tok/s" right after big number
     add eax,4
     mov edi,eax
-    mov esi,516
+    mov esi,515
     lea rdx,[k_hud_tps]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    ; Peak readout on right
-    mov edi,1132
-    mov esi,516
+    mov edi,1112
+    mov esi,515
     lea rdx,[k_hud_peak]
-    mov ecx,TUI_DIM
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_DIM]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
     lea rdi,[hud_str_buf]
     mov rsi,[q35_hud_metrics+HM_PEAK_TPS10]
     call tui_fmt_fixed1
-    mov edi,1180
-    mov esi,516
+    mov edi,1160
+    mov esi,515
     lea rdx,[hud_str_buf]
-    mov ecx,TUI_AMBER
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_AMBER]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    ; 32-sample throughput sparkline (y=536..583)
     mov edi,HUD_IN_X
-    mov esi,536
+    mov esi,534
     mov edx,HUD_IN_W
-    mov ecx,48
+    mov ecx,46
     lea r8,[hud_tps_hist]
     mov r9d,32
-    mov r10d,0x007c4a03
-    mov r11d,TUI_AMBER
+    mov r10d,[os_theme+TH_TPS_BODY]
+    mov r11d,[os_theme+TH_AMBER]
     call tui_draw_spark
 
-    ; 64K Context bar (y=594)
     mov rax,[q35_hud_metrics+HM_CTX_POS]
     mov rcx,[q35_hud_metrics+HM_CTX_MAX]
     test rcx,rcx
@@ -1743,21 +1595,21 @@ tui_hud_refresh:
     imul rax,100
     xor edx,edx
     div rcx
-    mov ebx,eax                         ; ctx_pct
+    mov ebx,eax
 
     mov edi,HUD_IN_X
-    mov esi,596
+    mov esi,590
     lea rdx,[k_hud_ctx]
-    mov ecx,TUI_TEXT
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_TEXT]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    mov edi,946
-    mov esi,594
-    mov edx,262
+    mov edi,856
+    mov esi,588
+    mov edx,342
     mov ecx,13
     mov r8d,ebx
-    mov r9d,TUI_TEAL
+    mov r9d,[os_theme+TH_TEAL]
     call tui_draw_seg_bar
 
     lea rdi,[hud_str_buf]
@@ -1765,117 +1617,115 @@ tui_hud_refresh:
     mov edx,3
     mov cl,' '
     call tui_fmt_u64
-    mov edi,1214
-    mov esi,596
+    mov edi,1204
+    mov esi,590
     lea rdx,[hud_str_buf]
-    mov ecx,TUI_TEAL
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_TEAL]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    mov edi,1240
-    mov esi,596
+    mov edi,1230
+    mov esi,590
     lea rdx,[k_hud_pct]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    ; TOKS : XXXXX / 65536 (FP16 KV)
     mov edi,HUD_IN_X
-    mov esi,616
+    mov esi,610
     lea rdx,[k_hud_toks]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
     lea rdi,[hud_str_buf]
     mov rsi,[q35_hud_metrics+HM_CTX_POS]
     mov edx,5
     mov cl,' '
     call tui_fmt_u64
-    mov edi,956
-    mov esi,616
+    mov edi,866
+    mov esi,610
     lea rdx,[hud_str_buf]
-    mov ecx,TUI_TEXT
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_TEXT]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    mov edi,1000
-    mov esi,616
+    mov edi,910
+    mov esi,610
     lea rdx,[k_hud_slash]
-    mov ecx,TUI_DIM
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_DIM]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
     lea rdi,[hud_str_buf]
     mov rsi,[q35_hud_metrics+HM_CTX_MAX]
     mov edx,5
     mov cl,' '
     call tui_fmt_u64
-    mov edi,1016
-    mov esi,616
+    mov edi,926
+    mov esi,610
     lea rdx,[hud_str_buf]
-    mov ecx,TUI_TEAL
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_TEAL]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    mov edi,1064
-    mov esi,616
+    mov edi,974
+    mov esi,610
     lea rdx,[k_hud_fp16]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    ; GEN : XXXXX tok | TURNS: XXX
     mov edi,HUD_IN_X
-    mov esi,634
+    mov esi,628
     lea rdx,[k_hud_gen]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
     lea rdi,[hud_str_buf]
     mov rsi,[q35_hud_metrics+HM_TOTAL_GEN]
     mov edx,5
     mov cl,' '
     call tui_fmt_u64
-    mov edi,956
-    mov esi,634
+    mov edi,866
+    mov esi,628
     lea rdx,[hud_str_buf]
-    mov ecx,TUI_TEXT
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_TEXT]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    mov edi,1004
-    mov esi,634
+    mov edi,914
+    mov esi,628
     lea rdx,[k_hud_turns]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
     lea rdi,[hud_str_buf]
     mov rsi,[q35_hud_metrics+HM_TURNS]
     mov edx,3
     mov cl,' '
     call tui_fmt_u64
-    mov edi,1116
-    mov esi,634
+    mov edi,1026
+    mov esi,628
     lea rdx,[hud_str_buf]
-    mov ecx,TUI_TEXT
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_TEXT]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    ; === G. Card 5 Dynamic: Ring-0 Live Uptime (HH:MM:SS) & LAN Endpoint ===
+    ; === Card 5: Ring-0 Uptime & LAN Endpoint ===
     mov edi,HUD_IN_X
-    mov esi,697
+    mov esi,689
     lea rdx,[k_hud_uptm]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
     mov rax,[hud_uptime_ticks]
     xor edx,edx
     mov rcx,3579545
-    div rcx                             ; rax = total seconds
+    div rcx
     xor edx,edx
     mov rcx,3600
-    div rcx                             ; rax = hours, rdx = rem_s
+    div rcx
     mov r13,rax
     mov rax,rdx
     xor edx,edx
     mov rcx,60
-    div rcx                             ; rax = mins, rdx = secs
+    div rcx
     mov r14,rax
     mov r15,rdx
 
@@ -1896,33 +1746,32 @@ tui_hud_refresh:
     mov edx,2
     mov cl,'0'
     call tui_fmt_u64
-    mov edi,956
-    mov esi,697
+    mov edi,866
+    mov esi,689
     lea rdx,[hud_str_buf]
-    mov ecx,TUI_TEXT
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_TEXT]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    mov edi,1036
-    mov esi,697
+    mov edi,946
+    mov esi,689
     lea rdx,[k_hud_64k]
-    mov ecx,TUI_TEAL
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_TEAL]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    ; Live Bare-Metal LAN Endpoint line (y=742): NET  : 192.168.1.xxx:8080 [e1000]
     mov edi,HUD_IN_X
-    mov esi,742
+    mov esi,734
     mov edx,HUD_IN_W
     mov ecx,10
-    mov r8d,TUI_BG_PANEL
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_rect
 
     mov edi,HUD_IN_X
-    mov esi,742
+    mov esi,734
     lea rdx,[k_hud_net_lbl]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
     cmp byte [net_up],0
@@ -1930,37 +1779,30 @@ tui_hud_refresh:
     lea rdi,[net_fmt_buf]
     mov esi,[net_ip]
     call net_fmt_ip
-    mov rdi,rax                         ; ptr to NUL after IP
+    mov rdi,rax
     lea r14,[net_fmt_buf+60]
     lea rsi,[k_hud_net_p8080]
     call http_buf_puts
     mov rsi,[net_name_ptr]
-    test rsi,rsi
-    jnz .net_nm
-    lea rsi,[k_nic_82540em]
-.net_nm:
     call http_buf_puts
     lea rsi,[k_hud_net_rb]
     call http_buf_puts
     mov byte [rdi],0
-
-    mov edi,956
-    mov esi,742
+    mov edi,866
+    mov esi,734
     lea rdx,[net_fmt_buf]
-    mov ecx,TUI_CYAN
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_ACCENT]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    jmp .ret
-
+    jmp .done
 .net_off:
-    mov edi,956
-    mov esi,742
+    mov edi,866
+    mov esi,734
     lea rdx,[k_hud_net_off]
-    mov ecx,TUI_MUTED
-    mov r8d,TUI_BG_PANEL
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-
-.ret:
+.done:
     pop r15
     pop r14
     pop r13
@@ -1970,42 +1812,47 @@ tui_hud_refresh:
     ret
 
 ; ----------------------------------------------------------------------------
-; tui_hud_idle_tick() - Called inside read_key_dual idle loop (~350ms refresh!)
+; tui_hud_refresh(edi=flags: bit0=query_pstate+temp, bit1=push_tps_hist)
+; Always updates compact Top Bar telemetry; updates Right-Pane HUD cards ONLY
+; when wm_right_mode == WM_MODE_HUD (never overwrites open C apps!).
 ; ----------------------------------------------------------------------------
-tui_hud_idle_tick:
+tui_hud_refresh:
+    push rbx
+    mov ebx,edi
     cmp byte [tui_active],0
     je .ret
-    ; Only touch ACPI PM timer port every 32 idle ticks (~10 ms) to avoid VMEXIT storms
-    inc dword [hud_idle_skip]
-    test dword [hud_idle_skip],31
-    jnz .ret
-    push rax
-    push rcx
-    push rdx
-    push rdi
-    mov dx,[timer_port]
-    test dx,dx
-    jz .done
-    in eax,dx
-    and eax,0xffffff
-    mov ecx,eax
-    sub ecx,[hud_idle_pm]
-    and ecx,0xffffff
-    cmp ecx,1250000                     ; ~0.35 sec at 3.579545 MHz
-    jb .done
-    mov [hud_idle_pm],eax
-    xor edi,edi
-    inc byte [hud_idle_cnt]
-    cmp byte [hud_idle_cnt],6           ; query live GSP-RM temp+pstate every ~2s
-    jb .do_ref
-    mov byte [hud_idle_cnt],0
-    mov edi,1
-.do_ref:
-    call tui_hud_refresh
-.done:
-    pop rdi
-    pop rdx
-    pop rcx
-    pop rax
+    cmp byte [draw_enabled],0
+    je .ret
+
+    call tui_tick_uptime
+    call tui_push_gpu_sample
+    test ebx,1
+    jz .no_ps
+    call tui_query_pstate
+    call tui_query_temp
+.no_ps:
+    test ebx,2
+    jz .no_tps
+    mov edi,[q35_hud_metrics+HM_CUR_TPS10]
+    call tui_push_tps_sample
+.no_tps:
+    ; Always update Top Bar live hardware strip + status pill + chat mode chip!
+    call wm_draw_topbar
+    call wm_draw_chat_mode_chip
+    ; Only redraw nvtop cards if Right Pane is currently showing HUD!
+    cmp byte [wm_right_mode],WM_MODE_HUD
+    jne .ret
+    call tui_hud_refresh_cards
 .ret:
+    pop rbx
     ret
+
+; Compatibility entry points bridged to Split-Pane WM (os/wm_split.inc)
+tui_draw_chrome:
+    jmp wm_redraw_all
+
+tui_clear_chat:
+    jmp wm_clear_chat
+
+tui_hud_idle_tick:
+    jmp wm_idle_tick

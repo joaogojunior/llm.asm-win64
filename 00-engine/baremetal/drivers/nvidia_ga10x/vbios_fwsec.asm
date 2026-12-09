@@ -60,6 +60,21 @@ api wpr_layout
     xor eax,eax
     ret
 
+; gsp_fw_heap_size(usable FB bytes) -> GSP WPR heap bytes, as R610
+; _kgspCalculateFwHeapSize sizes it for GA10x baremetal: 22 MiB LIBOS3 carveout
+; + 8 MiB base + 96 MiB client allocs + ALIGN(96 KiB * ceil(FB / 1 GiB), 1 MiB).
+; 12 GiB: 128, 24: 129, 48: 131 MiB. R610's 88 MiB floor never applies:
+; the result is always >= 126 MiB.
+api gsp_fw_heap_size
+    mov rax,rdi
+    add rax,(1<<30)-1
+    shr rax,30
+    imul rax,rax,96<<10
+    add rax,0xfffff
+    and rax,-0x100000
+    add rax,(22+8+96)<<20
+    ret
+
 ; Patch a v3 DMEM mapper in a mutable firmware image copy: DMEM, length,
 ; interface offset and FB-relative FRTS byte offset. All validation precedes writes.
 api fwsec_frts

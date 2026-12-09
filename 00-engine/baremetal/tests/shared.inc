@@ -1,6 +1,16 @@
 ; Ring-zero smoke test uses the same builders linked into the host suite.
 shared_selftest:
     push r12
+    lea rsi,[crc_check]
+    xor ecx,ecx
+    call crc32
+    test eax,eax
+    jnz .bad
+    lea rsi,[crc_check]
+    mov ecx,9
+    call crc32
+    cmp eax,0xcbf43926
+    jne .bad
     lea r12,[guest_workspace]
     mov rdi,r12
     lea rsi,[test_word]
@@ -85,3 +95,4 @@ shared_selftest:
     ret
 test_word: dd 0x12345678
 test_frames: dq 0x300000,0x301000
+crc_check: db '123456789'

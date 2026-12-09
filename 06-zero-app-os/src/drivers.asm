@@ -51,6 +51,10 @@ global timer_init
 global timer_ns
 global apic_timer_init
 global ps2_init
+extern usb2ps2_init
+extern usb2ps2_poll
+extern usb2ps2_kbd_byte
+extern usb2ps2_mouse_byte
 global ps2_poll_all
 global ps2_pop_key
 global ps2_flush_keys
@@ -1305,6 +1309,9 @@ ps2_init:
     mov     dword [rel key_ring_head], 0
     mov     dword [rel key_ring_tail], 0
     mov     byte [rel g_esc_pressed], 0
+    ; USB keyboard/mouse (xHCI) presented through the same byte path
+    mov     edi, [rel g_tsc_mhz]        ; calibrated by timer_init
+    call    usb2ps2_init
     ret
 
 ; void ps2_poll_all(void)
@@ -1315,10 +1322,13 @@ ps2_poll_all:
     push    r12
     lea     r12, [rel g_abi_page + 0x40] ; InputState *
     mov     ebx, 32                      ; bound work per poll to max 32 bytes
+    call    usb2ps2_poll
 .drain_lp:
     in      al, PS2_STATUS
+    cmp     al, 0xFF                     ; floating bus: no i8042 present
+    je      .try_usb
     test    al, 0x01                     ; Output buffer full?
-    jz      .done
+    jz      .try_usb
     mov     cl, al                       ; save status
     xor     eax, eax
     in      al, PS2_DATA
@@ -1326,6 +1336,7 @@ ps2_poll_all:
     jnz     .handle_mouse
 
     ; --- PS/2 Keyboard Byte (al = scancode set 1) ---
+.kbd_byte:
     cmp     al, 0xE0
     je      .next_byte
     cmp     al, 0xE1
@@ -1471,6 +1482,15 @@ ps2_poll_all:
     pop     r12
     pop     rbx
     ret
+
+.try_usb:
+    call    usb2ps2_kbd_byte
+    test    eax, eax
+    jns     .kbd_byte
+    call    usb2ps2_mouse_byte
+    test    eax, eax
+    jns     .handle_mouse
+    jmp     .done
 
 ; int32 ps2_pop_key(void) -> eax = ASCII or -1
 ps2_flush_keys:
