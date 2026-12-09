@@ -483,6 +483,8 @@ class FastAsmLLMEngine:
       return "".join(saida)
 
     saida = []
+    self._tids_loop = []
+    self.abortou_por_loop = False
     t1 = time.perf_counter()
     for _ in range(max_tokens):
       if pos >= self.max_ctx:
@@ -504,19 +506,42 @@ class FastAsmLLMEngine:
 
       pedaco = self.decode_token(tid)
       saida.append(pedaco)
+      if not hasattr(self, "_tids_loop"):
+        self._tids_loop = []
+      self._tids_loop.append(tid)
       if VERBOSE_CONSOLE:
         print(pedaco, end="", flush=True)
       if on_token is not None:
         on_token(pedaco)
 
+      # Detecta loop de tokens repetidos (ex: a,a,a ou bloco de ate 6 tokens x3)
+      loop_detectado = False
+      n_g = len(self._tids_loop)
+      for k in range(1, 7):
+        if n_g >= 3 * k:
+          b1 = self._tids_loop[-k:]
+          b2 = self._tids_loop[-2 * k : -k]
+          b3 = self._tids_loop[-3 * k : -2 * k]
+          if b1 == b2 == b3:
+            loop_detectado = True
+            break
+      if loop_detectado:
+        self.abortou_por_loop = True
+        if VERBOSE_CONSOLE:
+          print("\n[ASM-HTTP] Loop repetitivo detectado — abortando decode.", flush=True)
+        break
+
       ultimos = "".join(saida[-8:])
       if "</tool_call>" in ultimos or "</tool_response>" in ultimos:
         break
 
+      if pos >= self.max_ctx - 1:
+        break
       last_ptr = self.lib.llm_forward(tid, pos, 1)
       self.kv_cache.append(tid)
       pos += 1
 
+    self._tids_loop = []
     dt_d = time.perf_counter() - t1
     if VERBOSE_CONSOLE:
       print(
@@ -525,7 +550,6 @@ class FastAsmLLMEngine:
           flush=True,
       )
     return "".join(saida)
-
 
 engine: FastAsmLLMEngine | None = None
 
@@ -628,54 +652,125 @@ def formatar_mensagens_chatml(
 #      " houver erro, informe o motivo sem inventar valores."
 #  )
 
+#  sys_base = (
+#      "Voce e o Qwen3, um assistente de IA local rodando em ambiente Windows.\n"
+#      f"<tools>\n{schema_delegacao}\n</tools>\n"
+#      "### Diretrizes de Raciocinio (<think>)\n"
+#      "- Antes de chamar uma ferramenta: pense em no maximo 1 frase curta,"
+#      " literal e objetiva. Nunca altere extensoes ou nomes fornecidos pelo"
+#      " usuario.\n"
+#      "- Ao analisar dados ja recebidos: raciocine o necessario para comparar"
+#      " todos os valores ate a ultima linha e responder com precisao.\n"
+#      "- Quando a tarefa pedir uma conta aritmetica sobre numeros ja fornecidos:"
+#      " PROIBIDO fazer contas mentais ou step by step; apenas extraia os valores"
+#      " inteiros exatos e delegue"
+#      f' para {nome_tool} detalhando "calcular EXPRESSAO_MATEMATICA".'
+#      ' Para consultas de hardware, memoria, rede ou sistema, nunca use a palavra "calcular" —'
+#      ' use "obter" ou "executar".\n'
+#      "### Fases de Operacao\n"
+#      "1. **Resposta Direta (sem ferramenta):** Para duvidas conceituais,"
+#      " pedidos de ajuda ('como posso...', 'qual comando...', 'me ajuda...'),"
+#      " explicacoes de codigo ou leitura de dados ja visiveis em [Saida do"
+#      " ultimo comando executado], responda diretamente em portugues de"
+#      " maneira clara e conversacional.\n"
+#      "2. **Delegacao (com ferramenta):** Apenas quando o usuario pedir"
+#      " explicitamente para executar uma acao, obter um dado real da maquina"
+#      " ou calcular uma expressao numerica, emita imediatamente apos o <think>"
+#      " curto (se envolver comandos longos como systeminfo, ipconfig, set ou"
+#      " tasklist, inclua obrigatoriamente na tarefa o termo de filtro em"
+#      " portugues PT-BR, ex: 'filtrando por TERMO_FILTRO':\n"
+#      f'<tool_call>\n{{"name": "{nome_tool}", "arguments": {{"tarefa":'
+#      ' "descricao objetiva do que obter ou calcular (so cite um comando'
+#      ' especifico como systeminfo ou powershell se o usuario citar), adicione filtros'
+#      ' convenientes para o comando e parametros necessarios"}}}}\n</tool_call>\n'
+#      "3. **Sintese (<tool_response>):** Com os dados retornados, responda em"
+#      " portugues. Se a execução retornar erro, NUNCA repita o mesmo comando;"
+#      " reformule a chamada uma vez e se persistir, informe o motivo sem"
+#      " inventar valores. Se o retorno vier vazio ('sem saida'), nao invente"
+#      " nem estime valores, apenas informe que a saida veio vazia."
+#  )
+
   sys_base = (
       "Voce e o Qwen3, um assistente de IA local rodando em ambiente Windows.\n"
       f"<tools>\n{schema_delegacao}\n</tools>\n"
       "### Diretrizes de Raciocinio (<think>)\n"
-      "- Antes de chamar uma ferramenta: pense em no maximo 1 frase curta,"
-      " literal e objetiva. Nunca altere extensoes ou nomes fornecidos pelo"
-      " usuario.\n"
+      "- Antes de chamar uma ferramenta: escreva obrigatoriamente dentro de"
+      " <think> qual comando Windows (CMD, WMIC ou PowerShell) e filtros"
+      " exatos resolvem o pedido, e so depois feche </think> e emita"
+      " <tool_call> com esse comando exato.\n"
       "- Ao analisar dados ja recebidos: raciocine o necessario para comparar"
       " todos os valores ate a ultima linha e responder com precisao.\n"
-      "- Tarefa que envolva operacao matematica: PROIBIDO fazer contas mentais"
-      " ou step by step; apenas extraia os valores inteiros exatos e delegue para"
-      f" {nome_tool} detalhando \"calcular EXPRESSAO_MATEMATICA\".\n"
+      "- Quando a tarefa pedir uma conta aritmetica sobre numeros ja fornecidos:"
+      " PROIBIDO fazer contas mentais ou step by step; apenas extraia os valores"
+      f' inteiros exatos e delegue para {nome_tool} detalhando "calcular EXPRESSAO_MATEMATICA".\n'
       "### Fases de Operacao\n"
-      "1. **Resposta Direta (sem ferramenta):** Para duvidas gerais,"
-      " explicacoes de codigo ou perguntas cuja resposta nao matematica ja"
-      " esteja visivel em [Saida do ultimo comando executado], responda"
-      " diretamente em portugues.\n"
-      "2. **Delegacao (com ferramenta):** Para consultar arquivos/sistema,"
-      " executar comandos, variaveis de ambiente ou realizar qualquer calculo"
-      " aritmetico, emita imediatamente apos o <think> curto:\n"
+      "1. **Resposta Direta (sem ferramenta):** Para duvidas conceituais,"
+      " pedidos de ajuda ('como posso...', 'qual comando...', 'me ajuda...'),"
+      " explicacoes de codigo ou leitura de dados ja visiveis em [Saida do"
+      " ultimo comando executado], responda diretamente em portugues de"
+      " maneira clara e conversacional.\n"
+      "2. **Delegacao (com ferramenta):** Apos definir o melhor caminho"
+      " dentro de <think>, delegue enviando o comando Windows/PowerShell exato"
+      " apenas se tiver certeza absoluta da sintaxe (sem inventar classes WMI"
+      " ou parametros); caso contrario, descreva o objetivo completo com o"
+      " filtro desejado:\n"
       f'<tool_call>\n{{"name": "{nome_tool}", "arguments": {{"tarefa":'
-      ' "descricao literal do que obter, executar ou calcular incluindo parametros"}}}\n</tool_call>\n'
+      ' "COMANDO_EXATO_VALIDO ou descricao objetiva do que obter com filtro PT-BR"}}}}\n</tool_call>\n'
       "3. **Sintese (<tool_response>):** Com os dados retornados, responda em"
-      " portugues. Se faltar algum dado, reformule a chamada uma vez. Se"
-      " houver erro, informe o motivo sem inventar valores."
+      " portugues. Se o comando retornar erro, NUNCA repita o mesmo comando;"
+      " formule um comando alternativo valido uma vez e, se persistir, informe"
+      " o motivo sem inventar valores. Se o retorno vier vazio ('sem saida'),"
+      " nao invente nem estime valores, apenas informe que a saida veio vazia."
   )
+
+  sys_cliente = [
+      _extrair_texto(m.get("content")).strip()
+      for m in messages
+      if m.get("role") == "system" and _extrair_texto(m.get("content")).strip()
+  ]
+  if sys_cliente:
+    sys_base += "\n\n### Instrucoes do Modo Ativo\n" + "\n".join(sys_cliente)
 
   partes = [f"<|im_start|>system\n{sys_base}<|im_end|>\n"]
   ja_tem_tool_no_turno = any(m.get("role") == "tool" for m in messages)
 
-  # Pega apenas a ultima pergunta do usuario (ignora historico inchado do cliente)
-  ultima_pergunta = ""
-  for m in reversed(messages):
-    if m.get("role") == "user":
-      raw_txt = _extrair_texto(m.get("content"))
-      txt = re.sub(
-          r"<(system-reminder|environment|project-context|instructions|attached_files|tools)>.*?</\1>",
-          "",
-          raw_txt,
-          flags=re.DOTALL,
-      ).strip()
-      if (
-          txt
-          and not txt.lower().startswith("@agente")
-          and "continue from where you left off" not in txt.lower()
-      ):
-        ultima_pergunta = txt
-        break
+  # Monta historico limpo dos turnos anteriores (ate 6 mensagens recentes) + pergunta atual
+  mensagens_limpas = []
+  for m in messages:
+    role = m.get("role", "")
+    if role not in ("user", "assistant"):
+      continue
+    if role == "assistant" and m.get("tool_calls") and not _extrair_texto(m.get("content")).strip():
+      continue
+    raw_txt = _extrair_texto(m.get("content"))
+    txt = re.sub(
+        r"<(system-reminder|environment|project-context|instructions|attached_files|tools|think|tool_call|tool_response)>.*?</\1>",
+        "",
+        raw_txt,
+        flags=re.DOTALL,
+    ).strip()
+    if (
+        not txt
+        or txt.lower().startswith("@agente")
+        or "continue from where you left off" in txt.lower()
+    ):
+      continue
+    mensagens_limpas.append((role, txt))
+
+  historico_previo = mensagens_limpas[:-1][-6:]
+  for role_h, txt_h in historico_previo:
+    if role_h == "user":
+      partes.append(f"<|im_start|>user\n{txt_h}<|im_end|>\n")
+    else:
+      partes.append(
+          f"<|im_start|>assistant\n<think>\n</think>\n{txt_h}<|im_end|>\n"
+      )
+
+  ultima_pergunta = (
+      mensagens_limpas[-1][1]
+      if mensagens_limpas and mensagens_limpas[-1][0] == "user"
+      else ""
+  )
 
   ultimo_dado = getattr(engine, "ultimo_resultado_tool", "")
   low_perg = ultima_pergunta.lower()
@@ -730,13 +825,34 @@ def formatar_mensagens_chatml(
         )
 
   if ja_tem_tool_no_turno:
-    partes.append("<|im_start|>assistant\n<think>\n</think>\n")
+    ultimo_tool_txt = ""
+    for m in reversed(messages):
+      if m.get("role") == "tool":
+        ultimo_tool_txt = _extrair_texto(m.get("content")).lower()
+        break
+    teve_erro_tool = any(
+        k in ultimo_tool_txt
+        for k in (
+            "erro",
+            "error",
+            "inválid",
+            "invalid",
+            "não é reconhecido",
+            "not recognized",
+            "sem saida",
+            "exce",
+            "falh",
+        )
+    )
+    if teve_erro_tool and permitir_reasoning:
+      partes.append("<|im_start|>assistant\n<think>\n")
+    else:
+      partes.append("<|im_start|>assistant\n<think>\n</think>\n")
   elif permitir_reasoning:
     partes.append("<|im_start|>assistant\n<think>\n")
   else:
     partes.append("<|im_start|>assistant\n<think>\n</think>\n")
   return "".join(partes)
-
 
 def extrair_reasoning_e_tool_calls(
     texto_bruto: str, com_abertura_think: bool = True
@@ -1099,6 +1215,24 @@ class OpenAIHandler(BaseHTTPRequestHandler):
         _, _, tool_calls = extrair_reasoning_e_tool_calls(
             bruto_completo, com_abertura_think=True
         )
+        if not tool_calls and getattr(engine, "abortou_por_loop", False):
+          engine.abortou_por_loop = False
+          perg_loop = ""
+          for m in reversed(messages):
+            if m.get("role") == "user":
+              perg_loop = _extrair_texto(m.get("content")).strip()
+              break
+          if perg_loop:
+            tool_calls = [{
+                "id": f"call_loop_{int(time.time())}",
+                "type": "function",
+                "function": {
+                    "name": "executar_tarefa_local",
+                    "arguments": json.dumps(
+                        {"tarefa": perg_loop}, ensure_ascii=False
+                    ),
+                },
+            }]
         if not tool_calls and estado["buf_recente"] and not estado["em_tool"]:
           if estado["em_think"]:
             sobra = _limpar_tags_xml(estado["buf_recente"])
@@ -1118,7 +1252,8 @@ class OpenAIHandler(BaseHTTPRequestHandler):
           tarefas_executadas = set()
           resultado_81 = ""
 
-          for tentativa in range(2):
+          # mensgem inicial mais 3 tentativas
+          for tentativa in range(4):
             args_dict = json.loads(calls_pendentes[0]["function"]["arguments"])
             tarefa_str = args_dict.get("tarefa", "").strip()
             if tarefa_str.lower() in tarefas_executadas:
@@ -1164,7 +1299,8 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             _, _, novas_calls = extrair_reasoning_e_tool_calls(
                 bruto_turno, com_abertura_think=True
             )
-            if novas_calls and tentativa == 0:
+            # 3 tentativas
+            if novas_calls and tentativa < 3:
               nova_tarefa = (
                   json.loads(novas_calls[0]["function"]["arguments"])
                   .get("tarefa", "")

@@ -351,6 +351,12 @@ def tool_run_command(command: str) -> str:
   cmd_limpo = re.sub(
       r"^\s*cmd(?:\.exe)?\s+/c\s+", "", command.strip(), flags=re.IGNORECASE
   )
+  cmd_limpo = re.sub(
+      r"^(?:powershell|cmd|bash|shell|executar)\s*:\s*",
+      "",
+      cmd_limpo,
+      flags=re.IGNORECASE,
+  ).strip()
   while "\\\\" in cmd_limpo:
     cmd_limpo = cmd_limpo.replace("\\\\", "\\")
 
@@ -369,18 +375,49 @@ def tool_run_command(command: str) -> str:
         timeout=15,
     )
   elif re.match(
-      r'^\s*(?:python(?:\.exe)?|python3|py)\s+-c\s+(["\'])(.*)\1\\?"?\s*$',
+      r'^\s*(?:python(?:\.exe)?|python3|py)\s+-c\s+(["\'])(.*)\1[\\"\}\s]*$',
       cmd_limpo,
       re.IGNORECASE | re.DOTALL,
   ):
     m_py = re.match(
-        r'^\s*(?:python(?:\.exe)?|python3|py)\s+-c\s+(["\'])(.*)\1\\?"?\s*$',
+        r'^\s*(?:python(?:\.exe)?|python3|py)\s+-c\s+(["\'])(.*)\1[\\"\}\s]*$',
         cmd_limpo,
         re.IGNORECASE | re.DOTALL,
     )
     codigo_py = m_py.group(2).replace('\\"', '"').replace("\\'", "'")
     if codigo_py.count("(") > codigo_py.count(")"):
       codigo_py += ")" * (codigo_py.count("(") - codigo_py.count(")"))
+    m_ld = re.search(r"os\.listdir\(([^)]+)\)", codigo_py)
+    if m_ld and "os.path.join" not in codigo_py:
+      dir_arg = m_ld.group(1)
+      codigo_py = re.sub(
+          r"os\.path\.getsize\(\s*([a-zA-Z_]\w*)\s*\)",
+          rf"os.path.getsize(os.path.join({dir_arg}, \1))",
+          codigo_py,
+      )
+    if ";" in codigo_py and re.search(r";\s*(?:for|if|while)\b", codigo_py):
+      partes_py = [p.strip() for p in codigo_py.split(";") if p.strip()]
+      linhas_py = []
+      indent = 0
+      for p in partes_py:
+        if p.startswith("print(") and indent > 0:
+          indent = 0
+        while re.match(r"^(?:for|if|while)\b.+?:\s*(?:for|if|while)\b", p):
+          cab, resto = p.split(":", 1)
+          linhas_py.append("    " * indent + cab.strip() + ":")
+          indent += 1
+          p = resto.strip()
+        if re.match(r"^(?:for|if|while)\b.+?:\s*\S+", p):
+          cab, corpo_inline = p.split(":", 1)
+          linhas_py.append("    " * indent + cab.strip() + ":")
+          indent += 1
+          linhas_py.append("    " * indent + corpo_inline.strip())
+        elif p.endswith(":"):
+          linhas_py.append("    " * indent + p)
+          indent += 1
+        else:
+          linhas_py.append("    " * indent + p)
+      codigo_py = "\n".join(linhas_py)
     proc = subprocess.run(
         [sys.executable, "-c", codigo_py],
         capture_output=True,
@@ -410,8 +447,14 @@ def tool_run_command(command: str) -> str:
           timeout=15,
       )
     else:
+      cmd_cmd = re.sub(
+          r"\bfindstr\b([^|&>]*?)'([^']+)'",
+          r'findstr\1"\2"',
+          cmd_limpo,
+          flags=re.IGNORECASE,
+      )
       proc = subprocess.run(
-          cmd_limpo, shell=True, capture_output=True, text=False, timeout=15
+          cmd_cmd, shell=True, capture_output=True, text=False, timeout=15
       )
 
   out = (proc.stdout or b"").decode("cp850", errors="replace")
@@ -529,18 +572,26 @@ SYS_CHATML_FIXO = (
        "2. Para ler arquivo de texto, passe o caminho exato:\n"
        '<tool_call>\n{"name": "read_file", "arguments": {"file_path":'
        ' "caminho_do_arquivo"}}\n</tool_call>\n'
-       "3. Para calculos matematicos, PROIBIDO fazer contas"
+       "3. Quando a tarefa puder ser resolvida ou automatizada com um pequeno"
+       " script Python via run_command, voce tambem pode usar python -c"
+       " (usando expressao unica como sum(...) ou blocos com if ou for:\n"
+       '<tool_call>\n{"name": "run_command", "arguments": {"command": "python -c'
+       " 'total = 0\\nfor x in [1, 2]:\\n    total += x\\nprint(total)'\"}}\n</tool_call>\n"       
+       "4. Para calculos matematicos, PROIBIDO fazer contas"
        " step by step em <think>; apenas componha uma expressao unica em Python"
        " usando aspas simples dentro de command e os numeros inteiros fornecidos"
        " no contexto, emitindo imediatamente com:\n"
        '<tool_call>\n{"name": "run_command", "arguments": {"command": "python -c'
        " 'print(EXPRESSAO_MATEMATICA)'\"}}\n</tool_call>\n"
-       "4. Para sistema, rede, variaveis de ambiente ou programas no Windows"
-       " (hostname, ipconfig, echo %VAR%, set, where, etc.), componha o"
-       " comando de terminal e execute:\n"
+       "5. Para comandos de sistema, hardware, rede ou programas no Windows"
+       " PT-BR: se a tarefa ja trouxer um comando especifico (ex: wmic,"
+       " systeminfo, powershell, ipconfig), execute-o fielmente via"
+       " run_command; se trouxer apenas um objetivo aberto, componha o"
+       " comando Windows ou script Python adequado (filtrando saidas longas"
+       " com '| findstr /i' ou '| Select-Object'):\n"
        '<tool_call>\n{"name": "run_command", "arguments": {"command":'
-       ' "COMANDO_SHELL"}}\n</tool_call>\n'
-       "5. PROIBIDO responder sem <tool_call> ou apresentar resultados"
+       ' "COMANDO_OU_SCRIPT"}}\n</tool_call>\n'
+       "6. PROIBIDO responder sem <tool_call> ou apresentar resultados"
        " inventados ou simulados.\n"
        "<|im_end|>\n"
    )
@@ -610,40 +661,65 @@ def executar_loop_agente_standalone(
       ultima_tarefa = str(c).strip()
       break
 
-  prompt_completo = (
+  historico_chatml = (
       f"{SYS_CHATML_FIXO}"
       f"<|im_start|>user\n{ultima_tarefa}<|im_end|>\n"
-      "<|im_start|>assistant\n<think>\n"
   )
 
-  bruto = engine.gerar_com_prefix_cache(
-      prompt_completo, max_tokens=max_tokens, temp=temp
-  )
-  texto_sem_think = bruto.split("</think>")[-1] if "</think>" in bruto else bruto
-  texto_sem_think = re.sub(
-      r"<think>.*?</think>", "", texto_sem_think, flags=re.DOTALL
-  ).strip()
+  erro_anterior = "JSON invalido no <tool_call>."
+  for tentativa in range(2):
+    prompt_completo = (
+        f"{historico_chatml}"
+        "<|im_start|>assistant\n<think>\n"
+    )
+    bruto = engine.gerar_com_prefix_cache(
+        prompt_completo, max_tokens=max_tokens, temp=temp
+    )
+    texto_sem_think = bruto.split("</think>")[-1] if "</think>" in bruto else bruto
+    texto_sem_think = re.sub(
+        r"<think>.*?</think>", "", texto_sem_think, flags=re.DOTALL
+    ).strip()
 
-  m_inicio = re.search(r'\{\s*"name"\s*:', texto_sem_think)
-  if m_inicio:
-    trecho_json = texto_sem_think[m_inicio.start() :]
-    try:
-      call_obj, _ = json.JSONDecoder().raw_decode(trecho_json)
-      fn_name = call_obj.get("name", "")
-      fn_args = call_obj.get("arguments", {})
-    except json.JSONDecodeError:
-      m_name = re.search(r'"name"\s*:\s*"([^"]+)"', trecho_json)
-      m_cmd = re.search(
-          r'"command"\s*:\s*"(.*?)"\s*\}\s*\}', trecho_json, re.DOTALL
+    fn_name = ""
+    fn_args = {}
+    parse_ok = False
+    motivo_erro = ""
+
+    m_inicio = re.search(r'\{\s*"name"\s*:', texto_sem_think)
+    if m_inicio:
+      trecho_json = texto_sem_think[m_inicio.start() :]
+      try:
+        call_obj, _ = json.JSONDecoder().raw_decode(trecho_json)
+        fn_name = call_obj.get("name", "")
+        fn_args = call_obj.get("arguments", {})
+        if isinstance(fn_args, dict) and fn_name in FERRAMENTAS_REGISTRY:
+          parse_ok = True
+        else:
+          motivo_erro = (
+              f"Ferramenta '{fn_name}' inexistente ou 'arguments' nao e um"
+              " objeto JSON."
+          )
+      except json.JSONDecodeError as je:
+        m_name = re.search(r'"name"\s*:\s*"([^"]+)"', trecho_json)
+        m_cmd = re.search(
+            r'"command"\s*:\s*"(.*)"\s*\}\s*\}\s*(?:</tool_call>|$)',
+            trecho_json,
+            re.DOTALL,
+        )
+        if m_name and m_name.group(1) == "run_command" and m_cmd:
+          fn_name = "run_command"
+          fn_args = {"command": m_cmd.group(1)}
+          parse_ok = True
+        else:
+          motivo_erro = f"JSON malformado ({je.msg})."
+    else:
+      motivo_erro = (
+          "Formato invalido: voce nao emitiu <tool_call> com as chaves"
+          ' obrigatorias "name" e "arguments".'
       )
-      if m_name and m_name.group(1) == "run_command" and m_cmd:
-        fn_name = "run_command"
-        fn_args = {"command": m_cmd.group(1)}
-      else:
-        return "Erro ao executar ferramenta: JSON invalido no <tool_call>."
 
-    try:
-      if fn_name in FERRAMENTAS_REGISTRY:
+    if parse_ok:
+      try:
         print(
             f"\n[AGENTE-EXEC] Executando {fn_name}({fn_args})...",
             flush=True,
@@ -651,10 +727,26 @@ def executar_loop_agente_standalone(
         res = FERRAMENTAS_REGISTRY[fn_name]["fn"](**fn_args)
         print(f"[AGENTE-EXEC] Resultado: {res}", flush=True)
         return str(res)
-    except Exception as exc:
-      return f"Erro ao executar ferramenta: {exc}"
+      except Exception as exc:
+        return f"Erro ao executar ferramenta: {exc}"
 
-  return re.sub(r"</?tool_call>", "", texto_sem_think).strip()
+    erro_anterior = motivo_erro
+    if tentativa == 0:
+      print(
+          f"\n[AGENTE-RETRY] Feedback negativo ao modelo: {motivo_erro}",
+          flush=True,
+      )
+      historico_chatml += (
+          f"<|im_start|>assistant\n<think>\n</think>\n{texto_sem_think}<|im_end|>\n"
+          "<|im_start|>user\n"
+          f"ERRO DE VALIDACAO: {motivo_erro} "
+          "Corrija agora emitindo APENAS o bloco valido:\n"
+          '<tool_call>\n{"name": "run_command", "arguments": {"command":'
+          ' "COMANDO"}}\n</tool_call>'
+          "<|im_end|>\n"
+      )
+
+  return f"Erro ao executar ferramenta: {erro_anterior}"
 
 # ============================================================================
 # 4. Servidor HTTP OpenAI-Compatible (Zero Dependencias Externas)
@@ -663,11 +755,14 @@ class StandaloneAgentHandler(BaseHTTPRequestHandler):
 
   def _send_json(self, code: int, payload: dict):
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    self.send_response(code)
-    self.send_header("Content-Type", "application/json; charset=utf-8")
-    self.send_header("Content-Length", str(len(body)))
-    self.end_headers()
-    self.wfile.write(body)
+    try:
+      self.send_response(code)
+      self.send_header("Content-Type", "application/json; charset=utf-8")
+      self.send_header("Content-Length", str(len(body)))
+      self.end_headers()
+      self.wfile.write(body)
+    except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+      pass
 
   def do_GET(self):
     if self.path.endswith("/models"):
