@@ -13,7 +13,7 @@ import argparse
 import sys
 
 BASE_DIR = Path(__file__).resolve().parent
-DLL_PATH = BASE_DIR / "build_win64" / "llm_core.dll"
+DLL_PATH = BASE_DIR / "llm_core.dll"
 
 VERBOSE_CONSOLE = (
     True  # True = mostra tok/s, <think> e tokens em tempo real no console
@@ -222,9 +222,10 @@ class AsmLLMEngine:
 
       novos_cache = list(toks[:pos])
       saida = []
+      self.abortou_por_conta = False
       t0_dec = time.perf_counter()
       ultimo_log = t0_dec
-
+      
       for step in range(max_tokens):
         if pos >= self.max_ctx:
           break
@@ -245,12 +246,30 @@ class AsmLLMEngine:
         if VERBOSE_CONSOLE:
           print(pedaco, end="", flush=True)
 
+        # Detecta conta passo-a-passo dentro de <think> (2+ igualdades)
+        if pedaco in ("\n", ".", " ") and len(saida) >= 20:
+          txt_atual = "".join(saida)
+          if "</think>" not in txt_atual and "<tool_call>" not in txt_atual:
+            eqs = re.findall(
+                r"\b\d[\d,\.]*\s*[\+\-\*\/]\s*\d[\d,\.]*\s*=\s*\d",
+                txt_atual,
+            )
+            if len(eqs) >= 2:
+              self.abortou_por_conta = True
+              if VERBOSE_CONSOLE:
+                print(
+                    "\n[ASM-CORE] Conta passo-a-passo detectada no <think> —"
+                    " convertendo para <tool_call>...",
+                    flush=True,
+                )
+              break
+
         trecho_rec = "".join(saida[-8:])
         if "</tool_call>" in trecho_rec:
           break
         if "````" in trecho_rec or "\n\n\n\n" in trecho_rec:
           break
-        
+
         agora = time.perf_counter()
         if VERBOSE_CONSOLE and (agora - ultimo_log >= 15.0):
           dt_d = agora - t0_dec
@@ -368,6 +387,7 @@ def tool_run_command(command: str) -> str:
     expr = cmd_limpo
     if expr.count("(") > expr.count(")"):
       expr += ")" * (expr.count("(") - expr.count(")"))
+    cmd_executado_real = f'python -c "{expr}"'
     proc = subprocess.run(
         [sys.executable, "-c", expr],
         capture_output=True,
@@ -418,6 +438,7 @@ def tool_run_command(command: str) -> str:
         else:
           linhas_py.append("    " * indent + p)
       codigo_py = "\n".join(linhas_py)
+    cmd_executado_real = f'python -c "{codigo_py}"'
     proc = subprocess.run(
         [sys.executable, "-c", codigo_py],
         capture_output=True,
@@ -434,6 +455,7 @@ def tool_run_command(command: str) -> str:
         )
     )
     if eh_powershell:
+      cmd_executado_real = f"powershell.exe -Command {cmd_limpo}"
       proc = subprocess.run(
           [
               "powershell.exe",
@@ -453,6 +475,7 @@ def tool_run_command(command: str) -> str:
           cmd_limpo,
           flags=re.IGNORECASE,
       )
+      cmd_executado_real = f"cmd.exe /c {cmd_cmd}"
       proc = subprocess.run(
           cmd_cmd, shell=True, capture_output=True, text=False, timeout=15
       )
@@ -475,11 +498,10 @@ def tool_run_command(command: str) -> str:
 
   res = "\n".join(linhas_limpas)
   if not res:
-    return "(comando executado com sucesso, sem saida)"
-  if len(res) > 3500:
-    return res[:3500] + "\n...[saida truncada em 3500 chars]"
-  return res
- 
+    res = "(comando executado com sucesso, sem saida)"
+  elif len(res) > 3500:
+    res = res[:3500] + "\n...[saida truncada em 3500 chars]"
+  return f"[Comando executado]: {cmd_executado_real}\n[Saida]:\n{res}"
 
 def tool_read_file(file_path: str) -> str:
   p = Path(_normalizar_caminho(file_path))
@@ -562,39 +584,32 @@ TOOLS_DESC = "\n".join(
 
 SYS_CHATML_FIXO = (
        "<|im_start|>system\n"
-       "Voce e um executor de ferramentas Windows. Sua UNICA tarefa e emitir"
-       "imediatamente <tool_call> em JSON valido.\n"
+       "Voce e um executor de ferramentas Windows PT-BR. Sua UNICA tarefa e emitir"
+       " imediatamente <tool_call> em JSON valido.\n"
        f"<tools>\n{TOOLS_DESC}\n</tools>\n"
        "Regras:\n"
-       "1. Para listar pasta ou verificar arquivo, passe o caminho exato:\n"
+       "1. Para listar uma pasta inteira ou checar um arquivo,"
+       " passe o caminho literal:\n"
        '<tool_call>\n{"name": "check_file_exists", "arguments": {"file_path":'
-       ' "caminho_da_pasta"}}\n</tool_call>\n'
+       ' "caminho_da_pasta_ou_arquivo"}}\n</tool_call>\n'
        "2. Para ler arquivo de texto, passe o caminho exato:\n"
        '<tool_call>\n{"name": "read_file", "arguments": {"file_path":'
        ' "caminho_do_arquivo"}}\n</tool_call>\n'
-       "3. Quando a tarefa puder ser resolvida ou automatizada com um pequeno"
-       " script Python via run_command, voce tambem pode usar python -c"
-       " (usando expressao unica como sum(...) ou blocos com if ou for:\n"
+       "3. Para calculos aritmeticos ou pequenos scripts Python, emita"
+       " python -c usando expressao unica ou bloco curto com print(...):\n"
        '<tool_call>\n{"name": "run_command", "arguments": {"command": "python -c'
-       " 'total = 0\\nfor x in [1, 2]:\\n    total += x\\nprint(total)'\"}}\n</tool_call>\n"       
-       "4. Para calculos matematicos, PROIBIDO fazer contas"
-       " step by step em <think>; apenas componha uma expressao unica em Python"
-       " usando aspas simples dentro de command e os numeros inteiros fornecidos"
-       " no contexto, emitindo imediatamente com:\n"
-       '<tool_call>\n{"name": "run_command", "arguments": {"command": "python -c'
-       " 'print(EXPRESSAO_MATEMATICA)'\"}}\n</tool_call>\n"
-       "5. Para comandos de sistema, hardware, rede ou programas no Windows"
-       " PT-BR: se a tarefa ja trouxer um comando especifico (ex: wmic,"
-       " systeminfo, powershell, ipconfig), execute-o fielmente via"
-       " run_command; se trouxer apenas um objetivo aberto, componha o"
-       " comando Windows ou script Python adequado (filtrando saidas longas"
-       " com '| findstr /i' ou '| Select-Object'):\n"
+       " 'print(EXPRESSAO_OU_SCRIPT)'\"}}\n</tool_call>\n"
+       "4. Para comandos de sistema/hardware/rede no Windows PT-BR ou comandos"
+       " unix via wsl: execute o comando fielmente se ja vier especificado, ou"
+       " componha um comando Windows/Python real (filtrando saidas longas com"
+       " '| findstr /i' ou '| Select-Object'):\n"
        '<tool_call>\n{"name": "run_command", "arguments": {"command":'
-       ' "COMANDO_OU_SCRIPT"}}\n</tool_call>\n'
-       "6. PROIBIDO responder sem <tool_call> ou apresentar resultados"
+       ' "COMANDO_REAL"}}\n</tool_call>\n'
+       "5. PROIBIDO responder sem <tool_call> ou apresentar resultados"
        " inventados ou simulados.\n"
        "<|im_end|>\n"
    )
+
 
 def chamar_ferramenta_mcp_externa(
     comando_servidor: list[str], tool_name: str, arguments: dict
@@ -675,6 +690,18 @@ def executar_loop_agente_standalone(
     bruto = engine.gerar_com_prefix_cache(
         prompt_completo, max_tokens=max_tokens, temp=temp
     )
+    if getattr(engine, "abortou_por_conta", False):
+      engine.abortou_por_conta = False
+      abertura_py = (
+          '\n</think>\n<tool_call>\n{"name": "run_command",'
+          ' "arguments": {"command": "python -c \'print('
+      )
+      sufixo_py = engine.gerar_com_prefix_cache(
+          prompt_completo + bruto + abertura_py,
+          max_tokens=160,
+          temp=0.0,
+      )
+      bruto = bruto + abertura_py + sufixo_py
     texto_sem_think = bruto.split("</think>")[-1] if "</think>" in bruto else bruto
     texto_sem_think = re.sub(
         r"<think>.*?</think>", "", texto_sem_think, flags=re.DOTALL
@@ -724,11 +751,16 @@ def executar_loop_agente_standalone(
             f"\n[AGENTE-EXEC] Executando {fn_name}({fn_args})...",
             flush=True,
         )
-        res = FERRAMENTAS_REGISTRY[fn_name]["fn"](**fn_args)
-        print(f"[AGENTE-EXEC] Resultado: {res}", flush=True)
-        return str(res)
+        res = str(FERRAMENTAS_REGISTRY[fn_name]["fn"](**fn_args))
+        if not res.startswith("[Comando executado]:"):
+          res = f"[Ferramenta executada]: {fn_name}({fn_args})\n[Saida]:\n{res}"
+        print(f"[AGENTE-EXEC] Resultado:\n{res}", flush=True)
+        return res
       except Exception as exc:
-        return f"Erro ao executar ferramenta: {exc}"
+        return (
+            f"[Ferramenta executada]: {fn_name}({fn_args})\n"
+            f"[Erro]: {exc}"
+        )
 
     erro_anterior = motivo_erro
     if tentativa == 0:
@@ -941,7 +973,7 @@ if __name__ == "__main__":
   )
   parser.add_argument("--ctx", type=int, default=4096)
   parser.add_argument("--port", type=int, default=8080)
-  parser.add_argument("--threads", type=int, default=4)
+  parser.add_argument("--threads", type=int, default=min(4, os.cpu_count() or 2))
   args = parser.parse_args()
 
   modelo_escolhido = MODELOS_AGENTE[args.model]

@@ -11,9 +11,13 @@ import glob
 import os
 
 try:
-  import msvcrt
+  import readline
 except ImportError:
-  msvcrt = None
+  try:
+    import pyreadline3 as readline
+  except ImportError:
+    readline = None
+
 
 BASE_URL_8080 = "http://127.0.0.1:8080"
 BASE_URL_8081 = "http://127.0.0.1:8081"
@@ -59,82 +63,23 @@ def _completar_texto(buffer: str) -> list[str]:
 
   return []
 
-def ler_entrada_com_tab(prompt_texto: str, hist_comandos: list[str]) -> str:
-  if msvcrt is None or not sys.stdin.isatty():
-    return input(prompt_texto)
+def configurar_autocomplete_readline():
+  if readline is None:
+    return
 
-  sys.stdout.write(prompt_texto)
-  sys.stdout.flush()
-  buf: list[str] = []
-  idx_hist = len(hist_comandos)
+  def _completer(text: str, state: int):
+    buf = readline.get_line_buffer()
+    opcoes = _completar_texto(buf)
+    if state < len(opcoes):
+      if " " in buf:
+        return opcoes[state].split(None, 1)[-1]
+      return opcoes[state]
+    return None
 
-  def _redesenhar(novo_texto: str):
-    nonlocal buf
-    apagar = "\b \b" * len(buf)
-    buf = list(novo_texto)
-    sys.stdout.write(apagar + novo_texto)
-    sys.stdout.flush()
+  readline.set_completer_delims(" \t\n")
+  readline.set_completer(_completer)
+  readline.parse_and_bind("tab: complete")
 
-  while True:
-    ch = msvcrt.getwch()
-
-    # Enter
-    if ch in ("\r", "\n"):
-      sys.stdout.write("\n")
-      sys.stdout.flush()
-      texto = "".join(buf)
-      if texto.strip() and (not hist_comandos or hist_comandos[-1] != texto):
-        hist_comandos.append(texto)
-      return texto
-
-    # Ctrl+C / Ctrl+D
-    if ch in ("\x03", "\x04"):
-      raise KeyboardInterrupt
-
-    # Backspace
-    if ch == "\b":
-      if buf:
-        buf.pop()
-        sys.stdout.write("\b \b")
-        sys.stdout.flush()
-      continue
-
-    # Tab -> Autocomplete
-    if ch == "\t":
-      atual = "".join(buf)
-      opcoes = _completar_texto(atual)
-      if len(opcoes) == 1:
-        _redesenhar(opcoes[0])
-      elif len(opcoes) > 1:
-        prefixo_comum = os.path.commonprefix(opcoes)
-        if len(prefixo_comum) > len(atual):
-          _redesenhar(prefixo_comum)
-        else:
-          nomes_curtos = [
-              op.split(None, 1)[-1] if " " in op else op for op in opcoes
-          ]
-          sys.stdout.write("\n  " + "   ".join(nomes_curtos) + "\n")
-          sys.stdout.write(prompt_texto + atual)
-          sys.stdout.flush()
-      continue
-
-    # Teclas especiais (setas cima/baixo para historico de digitacao)
-    if ch in ("\x00", "\xe0"):
-      seta = msvcrt.getwch()
-      if seta == "H" and hist_comandos:  # Seta cima
-        idx_hist = max(0, idx_hist - 1)
-        _redesenhar(hist_comandos[idx_hist])
-      elif seta == "P" and hist_comandos:  # Seta baixo
-        idx_hist = min(len(hist_comandos), idx_hist + 1)
-        _redesenhar(
-            hist_comandos[idx_hist] if idx_hist < len(hist_comandos) else ""
-        )
-      continue
-
-    if ch.isprintable():
-      buf.append(ch)
-      sys.stdout.write(ch)
-      sys.stdout.flush()
 
 def extrair_ultimo_bloco_codigo(texto: str) -> str | None:
   blocos = re.findall(r"```[a-zA-Z0-9_+-]*\s*\n(.*?)```", texto, flags=re.DOTALL)
@@ -243,7 +188,11 @@ def enviar_mensagens_stream(
       if line.startswith(":"):
         if not em_reasoning and not em_content:
           dt_p = int(time.perf_counter() - t_inicio)
-          sys.stdout.write(f"\r[prefill em andamento... {dt_p}s]   ")
+          pct_str = line[1:].replace("ping", "").strip()
+          sufixo_pct = f" {pct_str} |" if pct_str else ""
+          sys.stdout.write(
+              f"\r[prefill em andamento...{sufixo_pct} {dt_p}s]   "
+          )
           sys.stdout.flush()
           mostrou_ping = True
         continue
@@ -362,14 +311,12 @@ def iniciar_chat():
       " /run [arquivo], /model <nome>, /temp <valor>, /clear, /quit"
   )
 
-  hist_comandos: list[str] = []
+  configurar_autocomplete_readline()
 
   while True:
     try:
       tag_modo = " [CODE]" if modo_codigo else ""
-      entrada = ler_entrada_com_tab(
-          f"\n[{modelo_atual}{tag_modo}] voce> ", hist_comandos
-      ).strip()
+      entrada = input(f"\n[{modelo_atual}{tag_modo}] voce> ").strip()
     except (EOFError, KeyboardInterrupt):
       break
 
