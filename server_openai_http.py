@@ -7,10 +7,14 @@ import re
 import threading
 import time
 import uuid
-import numpy as np
+import os
+from cluster_batch_engine import ClusterMultiBatchCoordinator
+
+engine: FastAsmLLMEngine | None = None
+coordinator: ClusterMultiBatchCoordinator | None = None
 
 BASE_DIR = Path(__file__).resolve().parent
-DLL_PATH = BASE_DIR / "build_win64" / "llm_core.dll"
+DLL_PATH = BASE_DIR / "llm_core.dll"
 
 MODELOS_DISPONIVEIS = {
     # Aliases curtos
@@ -76,7 +80,7 @@ class FastAsmLLMEngine:
     self.ultimo_resultado_tool = ""
 
   def _carregar_dll(self):
-    self.lib = ctypes.CDLL(str(self.dll_path))
+    self.lib = ctypes.WinDLL(str(self.dll_path))
     self.lib.llm_init.argtypes = [
         ctypes.c_char_p,
         ctypes.c_uint64,
@@ -245,9 +249,9 @@ class FastAsmLLMEngine:
 
     self.draft_lib = dlib
     self.draft_kv_cache = []
-    self.spec_bufs = np.zeros((8, self.vocab_size), dtype=np.float32)
+    self.spec_bufs = [(ctypes.c_float * self.vocab_size)() for _ in range(8)]
     self.spec_ptrs = (ctypes.c_uint64 * 8)(
-        *[self.spec_bufs[k].ctypes.data for k in range(8)]
+        *[ctypes.addressof(self.spec_bufs[k]) for k in range(8)]
     )
     print(
         "[ASM-HTTP] Speculative Draft ativo: qwen3-0.6b-q4_0.asmbin (N-gram +"
@@ -359,7 +363,10 @@ class FastAsmLLMEngine:
       n_lote = len(lote)
       arr = (ctypes.c_uint32 * n_lote)(*lote)
       self.lib.llm_forward_batchN_logits(arr, n_lote, pos, self.spec_ptrs)
-      preds = [int(np.argmax(self.spec_bufs[k])) for k in range(n_lote)]
+      preds = [
+          max(range(self.vocab_size), key=self.spec_bufs[k].__getitem__)
+          for k in range(n_lote)
+      ]
 
       self.kv_cache.append(nxt)
       acc = 0
@@ -445,6 +452,7 @@ class FastAsmLLMEngine:
     last_ptr = None
     end_pf = min(len(toks), self.max_ctx)
     total_novos = max(0, end_pf - pos)
+    self.prefill_pct = 0 if total_novos > 0 else 100
     BLOCO = 32
 
     while pos < end_pf:
@@ -454,6 +462,7 @@ class FastAsmLLMEngine:
       self.kv_cache.extend(toks[pos : pos + chunk_len])
       pos += chunk_len
       feitos = pos - prefixo_comum
+      self.prefill_pct = int((feitos / max(total_novos, 1)) * 100)
       if VERBOSE_CONSOLE and total_novos > BLOCO and feitos < total_novos:
         print(
             f"  [Prefill batch32] {feitos}/{total_novos} toks"
@@ -461,8 +470,9 @@ class FastAsmLLMEngine:
             flush=True,
         )
 
+    self.prefill_pct = 100
     dt_p = time.perf_counter() - t0_pf
-
+    
     if VERBOSE_CONSOLE and novos:
       print(
           f"[ASM-HTTP] Prefill concluido em {dt_p:.2f}s"
@@ -485,6 +495,8 @@ class FastAsmLLMEngine:
     saida = []
     self._tids_loop = []
     self.abortou_por_loop = False
+    self.abortou_por_conta = False
+
     t1 = time.perf_counter()
     for _ in range(max_tokens):
       if pos >= self.max_ctx:
@@ -492,14 +504,14 @@ class FastAsmLLMEngine:
       if temp <= 0.05 or last_ptr is None:
         tid = int(self.lib.llm_sample_greedy())
       else:
-        logits = np.ctypeslib.as_array(
-            last_ptr, shape=(self.vocab_size,)
-        ).astype(np.float64)
-        logits = logits / max(temp, 1e-4)
-        logits -= np.max(logits)
-        probs = np.exp(logits)
-        probs /= np.sum(probs)
-        tid = int(np.random.choice(self.vocab_size, p=probs))
+        import math
+        import random
+
+        inv_t = 1.0 / max(temp, 1e-4)
+        raw_logits = [last_ptr[i] * inv_t for i in range(self.vocab_size)]
+        max_l = max(raw_logits)
+        probs = [math.exp(v - max_l) for v in raw_logits]
+        tid = random.choices(range(self.vocab_size), weights=probs, k=1)[0]
 
       if tid in (TOK_ENDOFTEXT, TOK_IM_END):
         break
@@ -514,22 +526,45 @@ class FastAsmLLMEngine:
       if on_token is not None:
         on_token(pedaco)
 
-      # Detecta loop de tokens repetidos (ex: a,a,a ou bloco de ate 6 tokens x3)
+      # Detecta loop de blocos medios (4..11 toks x4) ou frases inteiras (12..64 toks x3)
       loop_detectado = False
       n_g = len(self._tids_loop)
-      for k in range(1, 7):
-        if n_g >= 3 * k:
+      for k in range(4, 65):
+        reps = 4 if k < 12 else 3
+        if n_g >= reps * k:
           b1 = self._tids_loop[-k:]
-          b2 = self._tids_loop[-2 * k : -k]
-          b3 = self._tids_loop[-3 * k : -2 * k]
-          if b1 == b2 == b3:
+          if all(
+              self._tids_loop[-(r + 1) * k : -r * k] == b1
+              for r in range(1, reps)
+          ):
             loop_detectado = True
             break
       if loop_detectado:
         self.abortou_por_loop = True
         if VERBOSE_CONSOLE:
-          print("\n[ASM-HTTP] Loop repetitivo detectado — abortando decode.", flush=True)
+          print(
+              "\n[ASM-HTTP] Loop repetitivo detectado — abortando decode.",
+              flush=True,
+          )
         break
+
+      # Detecta conta aritmetica passo-a-passo dentro de <think> (2+ igualdades)
+      if pedaco in ("\n", ".", " ") and len(saida) >= 20:
+        txt_atual = "".join(saida)
+        if "</think>" not in txt_atual and "<tool_call>" not in txt_atual:
+          eqs = re.findall(
+              r"\b\d[\d,\.]*\s*[\+\-\*\/]\s*\d[\d,\.]*\s*=\s*\d",
+              txt_atual,
+          )
+          if len(eqs) >= 2:
+            self.abortou_por_conta = True
+            if VERBOSE_CONSOLE:
+              print(
+                  "\n[ASM-HTTP] Conta passo-a-passo detectada no <think> —"
+                  " convertendo para <tool_call>...",
+                  flush=True,
+              )
+            break
 
       ultimos = "".join(saida[-8:])
       if "</tool_call>" in ultimos or "</tool_response>" in ultimos:
@@ -551,7 +586,10 @@ class FastAsmLLMEngine:
       )
     return "".join(saida)
 
+from cluster_batch_engine import ClusterMultiBatchCoordinator
+
 engine: FastAsmLLMEngine | None = None
+coordinator: ClusterMultiBatchCoordinator | None = None
 
 
 def _extrair_texto(content) -> str:
@@ -584,7 +622,7 @@ def _delegar_para_8081(tarefa: str) -> str:
       headers={"Content-Type": "application/json"},
       method="POST",
   )
-  with urllib.request.urlopen(req, timeout=120) as resp:
+  with urllib.request.urlopen(req, timeout=240) as resp:
     data = json.loads(resp.read().decode("utf-8"))
   return data["choices"][0]["message"]["content"]
 
@@ -624,33 +662,6 @@ def formatar_mensagens_chatml(
       },
       ensure_ascii=False,
   )
-  
-#  sys_base = (
-#      "Voce e o Qwen3, um assistente de IA local rodando em ambiente Windows.\n"
-#      f"<tools>\n{schema_delegacao}\n</tools>\n"
-#      "### Diretrizes de Raciocinio (<think>)\n"
-#      "- Antes de chamar uma ferramenta: pense em no maximo 1 frase curta,"
-#      " literal e objetiva. Nunca altere extensoes ou nomes fornecidos pelo"
-#      " usuario.\n"
-#      "- Ao analisar dados ja recebidos: raciocine o necessario para comparar"
-#      " todos os valores ate a ultima linha e responder com precisao.\n"
-#      "- Tarefa que envolva operacao matematica: PROIBIDO fazer contas mentais"
-#      " ou step by step; apenas extraia os valores inteiros exatos e delegue para"
-#      f" {nome_tool} detalhando \"calcular EXPRESSAO_MATEMATICA\".\n"
-#      "### Fases de Operacao\n"
-#      "1. **Resposta Direta (sem ferramenta):** Para duvidas gerais,"
-#      " explicacoes de codigo ou perguntas cuja resposta nao matematica ja"
-#      " esteja visivel em [Saida do ultimo comando executado], responda"
-#      " diretamente em portugues.\n"
-#      "2. **Delegacao (com ferramenta):** Para consultar arquivos/sistema,"
-#      " executar comandos, variaveis de ambiente ou realizar qualquer calculo"
-#      " aritmetico, emita imediatamente apos o <think> curto:\n"
-#      f'<tool_call>\n{{"name": "{nome_tool}", "arguments": {{"tarefa":'
-#      ' "descricao literal do que obter, executar ou calcular incluindo parametros"}}}\n</tool_call>\n'
-#      "3. **Sintese (<tool_response>):** Com os dados retornados, responda em"
-#      " portugues. Se faltar algum dado, reformule a chamada uma vez. Se"
-#      " houver erro, informe o motivo sem inventar valores."
-#  )
 
 #  sys_base = (
 #      "Voce e o Qwen3, um assistente de IA local rodando em ambiente Windows.\n"
@@ -690,38 +701,76 @@ def formatar_mensagens_chatml(
 #      " nem estime valores, apenas informe que a saida veio vazia."
 #  )
 
-  sys_base = (
-      "Voce e o Qwen3, um assistente de IA local rodando em ambiente Windows.\n"
-      f"<tools>\n{schema_delegacao}\n</tools>\n"
-      "### Diretrizes de Raciocinio (<think>)\n"
-      "- Antes de chamar uma ferramenta: escreva obrigatoriamente dentro de"
-      " <think> qual comando Windows (CMD, WMIC ou PowerShell) e filtros"
-      " exatos resolvem o pedido, e so depois feche </think> e emita"
-      " <tool_call> com esse comando exato.\n"
-      "- Ao analisar dados ja recebidos: raciocine o necessario para comparar"
-      " todos os valores ate a ultima linha e responder com precisao.\n"
-      "- Quando a tarefa pedir uma conta aritmetica sobre numeros ja fornecidos:"
-      " PROIBIDO fazer contas mentais ou step by step; apenas extraia os valores"
-      f' inteiros exatos e delegue para {nome_tool} detalhando "calcular EXPRESSAO_MATEMATICA".\n'
-      "### Fases de Operacao\n"
-      "1. **Resposta Direta (sem ferramenta):** Para duvidas conceituais,"
-      " pedidos de ajuda ('como posso...', 'qual comando...', 'me ajuda...'),"
-      " explicacoes de codigo ou leitura de dados ja visiveis em [Saida do"
-      " ultimo comando executado], responda diretamente em portugues de"
-      " maneira clara e conversacional.\n"
-      "2. **Delegacao (com ferramenta):** Apos definir o melhor caminho"
-      " dentro de <think>, delegue enviando o comando Windows/PowerShell exato"
-      " apenas se tiver certeza absoluta da sintaxe (sem inventar classes WMI"
-      " ou parametros); caso contrario, descreva o objetivo completo com o"
-      " filtro desejado:\n"
-      f'<tool_call>\n{{"name": "{nome_tool}", "arguments": {{"tarefa":'
-      ' "COMANDO_EXATO_VALIDO ou descricao objetiva do que obter com filtro PT-BR"}}}}\n</tool_call>\n'
-      "3. **Sintese (<tool_response>):** Com os dados retornados, responda em"
-      " portugues. Se o comando retornar erro, NUNCA repita o mesmo comando;"
-      " formule um comando alternativo valido uma vez e, se persistir, informe"
-      " o motivo sem inventar valores. Se o retorno vier vazio ('sem saida'),"
-      " nao invente nem estime valores, apenas informe que a saida veio vazia."
+  ult_user_low = ""
+  for m in reversed(messages):
+    if m.get("role") == "user":
+      ult_user_low = _extrair_texto(m.get("content")).lower()
+      break
+
+  eh_pergunta_conceitual = any(
+      g in ult_user_low
+      for g in (
+          "quais sao",
+          "quais são",
+          "quais os comando",
+          "qual o comando",
+          "qual comando",
+          "nao e pra executar",
+          "não é pra executar",
+          "nao execute",
+          "não execute",
+          "sem executar",
+          "apenas list",
+          "apenas mostr",
+          "me explique",
+          "como funciona",
+      )
+  ) and not any(
+      a in ult_user_low
+      for a in ("execute ", "rode ", "descubra ", "descobre ", "verifique ")
   )
+
+  if eh_pergunta_conceitual:
+    sys_base = (
+        "Voce e o Qwen3, um assistente de IA local rodando em ambiente Windows.\n"
+        "Responda diretamente em portugues de maneira clara, objetiva e"
+        " completa.\n"
+        "Nao emita blocos <tool_call> nem execute comandos; apenas explique ou"
+        " liste os comandos solicitados pelo usuario."
+    )
+  else:
+    sys_base = (
+        "Voce e o Qwen3, um assistente de IA local em Windows PT-BR.\n"
+        f"<tools>\n{schema_delegacao}\n</tools>\n"
+        "### Ferramentas do Agente Executor (8081) — Use Prioritariamente\n"
+        "- **check_file_exists(file_path):** listar diretorio inteiro ou"
+        " verificar arquivo exato (nunca use curingas nem extensao solta).\n"
+        "- **read_file(file_path):** ler conteudo de arquivos de texto/codigo.\n"
+        "- **run_command(command):** consultas no Windows PT-BR (WMIC,"
+        " PowerShell, systeminfo, ipconfig), comandos Unix via `wsl` ou"
+        " scripts Python. Em comandos potencialmente longos (systeminfo,"
+        " ipconfig, tasklist, set), filtre com `| findstr /i`"
+        " ou `| Select-Object` usando termos adequados.\n"
+        "- **run_command('calcular EXPRESSAO_MATEMATICA'):** contas aritmeticas"
+        " com numeros ja conhecidos no contexto.\n"
+        "### Diretrizes de Raciocinio (<think>)\n"
+        "- Escolha a ferramenta ou comando adequado dentro de <think>, feche"
+        " </think> e emita <tool_call>.\n"
+        "- Ao analisar dados recebidos, compare todos os valores ate a ultima"
+        " linha antes de responder.\n"
+        "### Fases de Operacao\n"
+        "1. **Resposta Direta (sem <tool_call>):** Para perguntas conceituais"
+        " ('quais sao...', 'qual o comando...', 'como posso...'), explicacoes"
+        " ou pedidos com 'nao execute' / 'apenas liste', responda direto em"
+        " portugues.\n"
+        "2. **Delegacao:**\n"
+        f'<tool_call>\n{{"name": "{nome_tool}", "arguments": {{"tarefa":'
+        ' "ferramenta prioritaria ou comando exato"}}}}\n</tool_call>\n'
+        "3. **Sintese (<tool_response>):** Responda em portugues com base nos"
+        " dados retornados. Se houver erro, nunca repita o mesmo comando"
+        " (tente uma alternativa valida ou informe o motivo); se a saida vier"
+        " vazia, apenas informe sem inventar valores."
+    )
 
   sys_cliente = [
       _extrair_texto(m.get("content")).strip()
@@ -1182,23 +1231,17 @@ class OpenAIHandler(BaseHTTPRequestHandler):
           _emitir_conteudo_seguro(forcar_fim=False)
         def _worker():
           try:
-            with engine.lock:
-              engine.garantir_configuracao(model_req=model_req, ctx_req=ctx_req)
-              prompt = formatar_mensagens_chatml(
-                  messages, tools, permitir_reasoning=True
-              )
-              #print(
-              #    "\n[DEBUG-PROMPT-8080]\n"
-              #    + prompt[-800:]
-              #    + "\n[/DEBUG-PROMPT-8080]\n",
-              #    flush=True,
-              #)
-              engine.gerar_com_prefix_cache(
-                  prompt,
-                  max_tokens=max_tokens,
-                  temp=temp,
-                  on_token=_on_token,
-              )
+            prompt = formatar_mensagens_chatml(
+                messages, tools, permitir_reasoning=True
+            )
+            coordinator.submit_request(
+                model_req=model_req,
+                ctx_req=ctx_req,
+                prompt=prompt,
+                max_tokens=max_tokens,
+                temp=temp,
+                on_token=_on_token,
+            )
           except Exception as exc:
             estado["emitiu_content"] = True
             _enviar_delta({"content": f"\nErro no motor ASM: {exc}"})
@@ -1206,33 +1249,43 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             done_evt.set()
 
         threading.Thread(target=_worker, daemon=True).start()
-        while not done_evt.wait(timeout=5.0):
+        while not done_evt.wait(timeout=2.0):
+          pct = getattr(engine, "prefill_pct", 0)
           with write_lock:
-            self.wfile.write(b": ping\n\n")
+            self.wfile.write(f": ping {pct}%\n\n".encode("utf-8"))
             self.wfile.flush()
 
         bruto_completo = "".join(estado["texto_total"])
+        if getattr(engine, "abortou_por_conta", False):
+          engine.abortou_por_conta = False
+          prompt_base = formatar_mensagens_chatml(
+              messages, tools, permitir_reasoning=True
+          )
+          prefixo_conta = (
+              prompt_base
+              + bruto_completo
+              + '\n</think>\n<tool_call>\n{"name": "executar_tarefa_local",'
+              ' "arguments": {"tarefa": "calcular '
+          )
+          estado["em_think"] = False
+          estado["em_tool"] = True
+          estado["buf_recente"] = ""
+          with engine.lock:
+            sufixo_json = engine.gerar_com_prefix_cache(
+                prefixo_conta,
+                max_tokens=160,
+                temp=0.0,
+                on_token=None,
+            )
+          bruto_completo = (
+              bruto_completo
+              + '\n</think>\n<tool_call>\n{"name": "executar_tarefa_local",'
+              ' "arguments": {"tarefa": "calcular '
+              + sufixo_json
+          )
         _, _, tool_calls = extrair_reasoning_e_tool_calls(
             bruto_completo, com_abertura_think=True
         )
-        if not tool_calls and getattr(engine, "abortou_por_loop", False):
-          engine.abortou_por_loop = False
-          perg_loop = ""
-          for m in reversed(messages):
-            if m.get("role") == "user":
-              perg_loop = _extrair_texto(m.get("content")).strip()
-              break
-          if perg_loop:
-            tool_calls = [{
-                "id": f"call_loop_{int(time.time())}",
-                "type": "function",
-                "function": {
-                    "name": "executar_tarefa_local",
-                    "arguments": json.dumps(
-                        {"tarefa": perg_loop}, ensure_ascii=False
-                    ),
-                },
-            }]
         if not tool_calls and estado["buf_recente"] and not estado["em_tool"]:
           if estado["em_think"]:
             sobra = _limpar_tags_xml(estado["buf_recente"])
@@ -1252,10 +1305,26 @@ class OpenAIHandler(BaseHTTPRequestHandler):
           tarefas_executadas = set()
           resultado_81 = ""
 
-          # mensgem inicial mais 3 tentativas
-          for tentativa in range(4):
+          # mensgem inicial mais 1 tentativas
+          for tentativa in range(2):
+            fn_chamada = calls_pendentes[0]["function"].get("name", "")
             args_dict = json.loads(calls_pendentes[0]["function"]["arguments"])
-            tarefa_str = args_dict.get("tarefa", "").strip()
+            tarefa_str = (
+                args_dict.get("tarefa")
+                or args_dict.get("command")
+                or (
+                    f"usar {fn_chamada} em {args_dict.get('file_path')}"
+                    if args_dict.get("file_path")
+                    else ""
+                )
+                or ""
+            ).strip()
+            if not tarefa_str:
+              for m in reversed(messages):
+                if m.get("role") == "user":
+                  tarefa_str = _extrair_texto(m.get("content")).strip()
+                  break
+
             if tarefa_str.lower() in tarefas_executadas:
               break
             tarefas_executadas.add(tarefa_str.lower())
@@ -1274,9 +1343,45 @@ class OpenAIHandler(BaseHTTPRequestHandler):
                 )
             })
 
+            res_low = resultado_81.lower()
+            falhou_exec = any(
+                k in res_low
+                for k in (
+                    "erro",
+                    "error",
+                    "inválid",
+                    "invalid",
+                    "não é reconhecido",
+                    "not recognized",
+                    "sem saida",
+                    "exce",
+                    "falh",
+                    "saida truncada em 3500 chars",
+                )
+            )
+            truncou_saida = "saida truncada em 3500 chars" in res_low
+
+            if truncou_saida:
+              conteudo_tool_turno = (
+                  f"{resultado_81}\n\n[SAIDA TRUNCADA — PERDA DE DADOS]: A"
+                  " saida ultrapassou 3500 caracteres e foi cortada. Se o"
+                  " dado solicitado nao aparecer acima, tente novamente UMA vez"
+                  " adicionando um filtro '| findstr /i \"TERMO\"' apropriado"
+                  " em PT-BR."
+              )
+            elif falhou_exec:
+              conteudo_tool_turno = (
+                  f"{resultado_81}\n\n[FALHA NA EXECUCAO]: A tarefa"
+                  f" '{tarefa_str}' falhou. PROIBIDO repetir esta mesma"
+                  " tarefa; use outro comando valido ou explique o erro ao"
+                  " usuario."
+              )
+            else:
+              conteudo_tool_turno = resultado_81
+
             msgs_turno.extend([
                 {"role": "assistant", "tool_calls": calls_pendentes},
-                {"role": "tool", "content": resultado_81},
+                {"role": "tool", "content": conteudo_tool_turno},
             ])
             prompt_seguinte = formatar_mensagens_chatml(
                 msgs_turno, tools, permitir_reasoning=True
@@ -1299,26 +1404,47 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             _, _, novas_calls = extrair_reasoning_e_tool_calls(
                 bruto_turno, com_abertura_think=True
             )
-            # 3 tentativas
-            if novas_calls and tentativa < 3:
+            bloqueou_duplicada = False
+            if novas_calls and tentativa == 0 and falhou_exec:
+              fn_nova = novas_calls[0]["function"].get("name", "")
+              args_nova = json.loads(novas_calls[0]["function"]["arguments"])
               nova_tarefa = (
-                  json.loads(novas_calls[0]["function"]["arguments"])
-                  .get("tarefa", "")
+                  (
+                      args_nova.get("tarefa")
+                      or args_nova.get("command")
+                      or (
+                          f"usar {fn_nova} em {args_nova.get('file_path')}"
+                          if args_nova.get("file_path")
+                          else ""
+                      )
+                      or ""
+                  )
                   .strip()
                   .lower()
               )
               if nova_tarefa and nova_tarefa not in tarefas_executadas:
                 calls_pendentes = novas_calls[:1]
                 continue
+              if nova_tarefa in tarefas_executadas:
+                bloqueou_duplicada = True
             break
 
           estado["buf_recente"] = ""
           if not estado["emitiu_content"]:
-            fb = _extrair_fallback_do_think("".join(estado["texto_total"]))
-            if fb:
-              _enviar_delta({"content": fb})
-            elif resultado_81:
-              _enviar_delta({"content": resultado_81})
+            if bloqueou_duplicada:
+              _enviar_delta({
+                  "content": (
+                      f"A execucao falhou ({resultado_81}) e a tentativa de"
+                      f" repetir a mesma chamada ('{tarefa_str}') foi"
+                      " bloqueada."
+                  )
+              })
+            else:
+              fb = _extrair_fallback_do_think("".join(estado["texto_total"]))
+              if fb:
+                _enviar_delta({"content": fb})
+              elif resultado_81:
+                _enviar_delta({"content": resultado_81})
           _enviar_delta({}, finish_reason="stop")
 
         with write_lock:
@@ -1344,14 +1470,16 @@ class OpenAIHandler(BaseHTTPRequestHandler):
         )
         return
 
-      with engine.lock:
-        engine.garantir_configuracao(model_req=model_req, ctx_req=ctx_req)
-        prompt = formatar_mensagens_chatml(
-            messages, tools, permitir_reasoning=True
-        )
-        bruto = engine.gerar_com_prefix_cache(
-            prompt, max_tokens=max_tokens, temp=temp
-        )
+      prompt = formatar_mensagens_chatml(
+          messages, tools, permitir_reasoning=True
+      )
+      bruto = coordinator.submit_request(
+          model_req=model_req,
+          ctx_req=ctx_req,
+          prompt=prompt,
+          max_tokens=max_tokens,
+          temp=temp,
+      )
 
       reasoning, conteudo, tool_calls = extrair_reasoning_e_tool_calls(
           bruto, com_abertura_think=True
@@ -1445,7 +1573,7 @@ if __name__ == "__main__":
   )
   parser.add_argument(
       "--model",
-      choices=["1.7b", "0.6b", "1.7b-q8", "0.6b-q8"],
+      choices=["0.6b", "0.6b-q4k", "0.6b-q8", "1.7b", "1.7b-q4k", "1.7b-q8", "4b", "4b-q4k", "4b-q8"],
       default="1.7b-q8",
       help="Modelo inicial: 1.7b-q8 (padrao), 0.6b, 1.7b ou 0.6b-q8",
   )
@@ -1461,20 +1589,37 @@ if __name__ == "__main__":
       default=8080,
       help="Porta HTTP (padrao: 8080)",
   )
+  parser.add_argument("--mode", choices=["standalone", "tp", "pipeline", "megatron", "remote"], default="standalone", help="Modo de execucao")
+  parser.add_argument("--worker", default="192.168.1.8", help="IP do Worker remoto")
+  parser.add_argument("--mtu", type=int, default=1500, help="MTU UDP")
+  parser.add_argument("--dtype", choices=["fp16", "fp32", "q8", "delta-q4"], default="fp16", help="Precisao de transporte de rede")
+  parser.add_argument("--split", default="auto", help="Camada de corte no Pipeline (auto ou 0..N)")
+  parser.add_argument("--remote-pct", default="auto", help="Percentual remoto no TP/Megatron (auto ou 0..95)")
   parser.add_argument(
       "--threads",
       type=int,
-      default=4,
-      help="Threads CPU (padrao: 4)",
+      default=min(4, os.cpu_count() or 2),
+      help="Threads CPU (padrao: automatico ate 4)",
   )
   args = parser.parse_args()
 
+  init_threads = (args.threads + 1) if args.mode == "tp" else args.threads
   engine = FastAsmLLMEngine(
       DLL_PATH,
       MODELOS_DISPONIVEIS[args.model],
       max_ctx=args.ctx,
-      threads=args.threads,
+      threads=init_threads,
   )
+  coordinator = ClusterMultiBatchCoordinator(
+      engine,
+      mode=args.mode,
+      worker_ip=args.worker,
+      mtu=args.mtu,
+      dtype=args.dtype,
+      split_override=args.split,
+      remote_pct=args.remote_pct,
+  )
+  coordinator.configure_backend(MODELOS_DISPONIVEIS[args.model])
   server = ThreadingHTTPServer(("0.0.0.0", args.port), OpenAIHandler)
   print(
       f"Servidor OpenAI ASM ({args.model.upper()}) rodando em"
