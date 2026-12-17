@@ -78,7 +78,7 @@ extern log_f64
 
 extern matmul_set_fp16
 extern dequant_row_q8_0
-%if FAST_Q8 && !SSE2
+%if FAST_Q8 || SSE2
 extern matmul_set_wq4
 %ifndef QWEN35
 extern dequant_row_q4_0
@@ -131,7 +131,7 @@ global gqa_attn_range
 ; Select the weight type (Q4_0 / Q8_0) of the next layer matmul from CTX_Q4_LAYERS
 %macro SET_WQ4 1
 %ifndef QWEN35
-%if FAST_Q8 && !SSE2
+%if FAST_Q8 || SSE2
     xor     edi, edi                    ; 0 = Q8_0
     test    dword [rbx + CTX_Q4_LAYERS], %1
     jz      %%set
@@ -179,7 +179,7 @@ global gqa_attn_range
 ; Select the weight type of descriptor slot %2 (2..5) for the next matmul.
 ; %1 = the layer's DESC_QTYPES (all Q8_0 unless HDR_FLAG2_EXT_QUANT). Clobbers rdi.
 %macro SET_WQ4_SLOT 2
-%if FAST_Q8 && !SSE2
+%if FAST_Q8 || SSE2
     mov     edi, %1
     shr     edi, 2*%2
     and     edi, 3
@@ -346,7 +346,7 @@ model_init:
     je      .ver_ok
     cmp     eax, ASMBIN_VERSION_V2
     je      .ver_ok
-%if FAST_Q8 && !SSE2
+%if FAST_Q8 || SSE2
     cmp     eax, ASMBIN_VERSION_V4
     jne     .err_bad_hdr
     mov     edx, [r15 + HDR_FLAGS]
@@ -435,7 +435,7 @@ model_init:
     mov     edi, ecx
     call    matmul_set_fp16
 %ifndef QWEN35
-%if FAST_Q8 && !SSE2
+%if FAST_Q8 || SSE2
     xor     edi, edi
     call    matmul_set_wq4              ; until transformer_forward selects per tensor
 %endif
@@ -1140,7 +1140,7 @@ model_check:
     lea     rax, [rel me_flags]
     test    dword [rdi + HDR_FLAGS], ~(HDR_FLAG_TIED_EMB | HDR_FLAG_QK_NORM | HDR_FLAG_FP16_SCALES)
     jnz     .mc_ret
-%if FAST_Q8 && !SSE2
+%if FAST_Q8 || SSE2
     test    dword [rdi + HDR_FLAGS2], ~(HDR_FLAG2_ATTN_OUT_GATE | HDR_FLAG2_NORMS_1PW_BAKED | HDR_FLAG2_EXT_QUANT)
 %else
     test    dword [rdi + HDR_FLAGS2], ~(HDR_FLAG2_ATTN_OUT_GATE | HDR_FLAG2_NORMS_1PW_BAKED)  ; no Q4 kernel
@@ -1871,7 +1871,7 @@ transformer_forward:
     mov     rsi, [rbx + CTX_BUF_X]
     mov     rdx, rax                    ; dim
 %ifndef QWEN35
-%if FAST_Q8 && !SSE2
+%if FAST_Q8 || SSE2
     test    ecx, ecx
     jz      .emb_q8
     call    dequant_row_q4_0
@@ -2353,7 +2353,7 @@ transformer_forward:
 
 .layers_done:
 %ifdef QWEN35
-%if FAST_Q8 && !SSE2
+%if FAST_Q8 || SSE2
     xor     edi, edi                    ; back to Q8_0 for the LM head and other callers
     call    matmul_set_wq4
 %endif
@@ -2373,7 +2373,7 @@ transformer_forward:
 %endif
 
 %ifndef QWEN35
-%if FAST_Q8 && !SSE2
+%if FAST_Q8 || SSE2
     mov     edi, [rbx + CTX_Q4_EMBED]   ; Q4 only when the head is tied
     call    matmul_set_wq4
 %endif
@@ -2470,10 +2470,6 @@ transformer_prefill:
     jb      .per_token
     cmp     qword [rbx + CTX_BB_X], 0
     je      .per_token
-    cmp     dword [rbx + CTX_Q4_LAYERS], 0  ; Q4_0 / Q4_K projections (.asmbin v4)
-    jne     .per_token
-    cmp     dword [rbx + CTX_Q4_EMBED], 0   ; Q4_0 embedding / LM head
-    jne     .per_token
 
 .chunk_lp:
     test    r13, r13
@@ -2544,6 +2540,7 @@ bb_matmul:
     mov     rbp, r8                     ; out
     mov     [rel q8b_out_stride], r9
     mov     [rsp], rax                  ; M
+    mov     qword [rel q8b_n], 0
 
     xor     ebx, ebx
 .q_lp:
@@ -2663,14 +2660,31 @@ transformer_forward_batch:
     mov     ecx, [rbx + CTX_SCALE_SHIFT]
     mov     rdx, rax
     shr     rdx, cl
+%ifndef QWEN35
+    mov     ecx, [rbx + CTX_Q4_EMBED]
+    mov     r8, rax
+    shr     r8, cl
+    add     rdx, r8                     ; emb_row_stride
+%else
     add     rdx, rax                    ; emb_row_stride
+%endif
     imul    rdi, rdx
     add     rdi, [rbx + CTX_EMB_PTR]
     mov     rsi, r12
     imul    rsi, [rsp + 152]
     add     rsi, [rbx + CTX_BB_X]
     mov     rdx, rax
+%ifndef QWEN35
+%if FAST_Q8 || SSE2
+    cmp     dword [rbx + CTX_Q4_EMBED], 0
+    jz      .bb_emb_q8
+    call    dequant_row_q4_0
+    jmp     .bb_emb_done
+.bb_emb_q8:
+%endif
+%endif
     call    dequant_row_q8_0
+.bb_emb_done:
 
     mov     rdi, r12
     imul    rdi, [rsp + 184]
@@ -2726,6 +2740,9 @@ transformer_forward_batch:
     mov     rax, [rbx + CTX_Q_DIM]
     add     rax, [rbx + CTX_KV_DIM]
     add     rax, [rbx + CTX_KV_DIM]
+    push    rdi
+    SET_WQ4 Q4C_QKV
+    pop     rdi
     call    bb_matmul
 
     ; 2c. Per token: QK-norm, RoPE, KV store at pos0 + b, causal attention
@@ -2877,6 +2894,9 @@ transformer_forward_batch:
     mov     r8,  [rbx + CTX_BB_XB]
     mov     r9,  [rsp + 152]
     mov     rax, [rbx + CTX_DIM]
+    push    rdi
+    SET_WQ4 Q4C_O
+    pop     rdi
     call    bb_matmul
     call    bb_residual
 
@@ -2907,6 +2927,9 @@ transformer_forward_batch:
     mov     r9,  [rsp + 176]
     mov     rax, [rbx + CTX_HIDDEN_DIM]
     add     rax, rax
+    push    rdi
+    SET_WQ4 Q4C_GU
+    pop     rdi
     call    bb_matmul
 
     xor     r12d, r12d
@@ -2933,6 +2956,9 @@ transformer_forward_batch:
     mov     r8,  [rbx + CTX_BB_XB]
     mov     r9,  [rsp + 152]
     mov     rax, [rbx + CTX_DIM]
+    push    rdi
+    SET_WQ4 Q4C_DOWN
+    pop     rdi
     call    bb_matmul
     call    bb_residual
 
@@ -2959,6 +2985,12 @@ transformer_forward_batch:
     vmovss  xmm0, [rbx + CTX_RMS_EPS]
     call    rmsnorm_avx2
 
+%ifndef QWEN35
+%if FAST_Q8 || SSE2
+    mov     edi, [rbx + CTX_Q4_EMBED]
+    call    matmul_set_wq4
+%endif
+%endif
     mov     rdi, [rbx + CTX_LMHEAD_PTR] ; lm_head (== embed when tied)
     mov     rsi, [rbx + CTX_BUF_X]
     mov     rdx, [rbx + CTX_BUF_LOGITS]

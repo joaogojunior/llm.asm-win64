@@ -26,6 +26,11 @@ extern gqa_attn_range
 extern q8b_n
 %endif
 
+global tp_set_remote_worker
+global tp_remote_fn
+global tp_set_thread_weights
+
+
 section .text
 
 global tp_init
@@ -34,6 +39,68 @@ global tp_matmul_q8_0
 %if FAST_Q8
 global tp_gqa_attn
 %endif
+
+; void tp_set_remote_worker(uint64 n_local_threads, void* remote_fn)
+; Win64 ABI: RCX = n_local_threads, RDX = ponteiro para udp_proxy_matmul
+tp_set_remote_worker:
+    test    rcx, rcx
+    jz      .skip_local
+    mov     [rel tp_local_threads], rcx
+.skip_local:
+    mov     [rel tp_remote_fn], rdx
+    ret
+	
+; void tp_set_thread_weights(const uint32* weights, uint64 n_threads)
+; Win64 ABI: RCX = weights array (len N), RDX = N
+tp_set_thread_weights:
+    test    rcx, rcx
+    jz      .disable
+    cmp     rdx, 1
+    jle     .disable
+    cmp     rdx, MAX_THREADS
+    jg      .disable
+
+    ; 1. Soma todos os pesos em R8
+    xor     r8d, r8d
+    xor     r9d, r9d
+.sum_lp:
+    cmp     r9, rdx
+    jae     .sum_done
+    mov     eax, [rcx + r9 * 4]
+    add     r8, rax
+    inc     r9
+    jmp     .sum_lp
+.sum_done:
+    test    r8, r8
+    jz      .disable
+
+    ; 2. Preenche tp_split_cum[0..N] em escala 0..65536
+    lea     r10, [rel tp_split_cum]
+    mov     dword [r10], 0
+    xor     r11, r11                    ; soma parcial
+    xor     r9d, r9d
+.cum_lp:
+    cmp     r9, rdx
+    jae     .cum_done
+    mov     eax, [rcx + r9 * 4]
+    add     r11, rax
+    mov     rax, r11
+    shl     rax, 16                     ; * 65536
+    push    rdx
+    xor     edx, edx
+    div     r8                          ; / total_weight
+    pop     rdx
+    mov     [r10 + r9 * 4 + 4], eax
+    inc     r9
+    jmp     .cum_lp
+.cum_done:
+    mov     dword [r10 + rdx * 4], 65536
+    mov     dword [rel tp_use_weights], 1
+    ret
+
+.disable:
+    mov     dword [rel tp_use_weights], 0
+    ret
 
 ; ----------------------------------------------------------------------------
 ; void tp_init(uint64 n_threads)
@@ -55,6 +122,9 @@ tp_init:
     mov     rdi, MAX_THREADS
 .store_n:
     mov     [rel tp_n_threads], rdi
+    mov     [rel tp_local_threads], rdi
+	mov     qword [rel tp_remote_fn], 0
+	mov     dword [rel tp_use_weights], 0
     mov     dword [rel tp_gen], 0
     mov     dword [rel tp_stop], 0
     mov     dword [rel tp_waiters], 0
@@ -157,6 +227,40 @@ tp_init:
 
     mov     rcx, [rel tp_M]
     mov     r8, [rel tp_n_threads]
+
+    cmp     qword [rel tp_K], 0
+    jne     .calc_bounds
+    mov     r8, [rel tp_local_threads]
+    test    r8, r8
+    cmovz   r8, [rel tp_n_threads]
+    cmp     r12, r8
+    jae     .job_done
+
+.calc_bounds:
+    cmp     qword [rel tp_K], 0
+    je      .uniform_bounds
+    cmp     dword [rel tp_use_weights], 0
+    je      .uniform_bounds
+
+    ; Weighted bounds: start = ((M * cum[tid]) >> 16) & ~1
+    lea     r9, [rel tp_split_cum]
+    mov     eax, [r9 + r12 * 4]
+    imul    rax, rcx
+    shr     rax, 16
+    and     rax, -2
+    mov     r14, rax
+
+    lea     rax, [r12 + 1]
+    cmp     rax, r8
+    je      .last_slice
+    mov     eax, [r9 + rax * 4]
+    imul    rax, rcx
+    shr     rax, 16
+    and     rax, -2
+    mov     r15, rax
+    jmp     .run_slice
+
+.uniform_bounds:
 %if FAST_Q8
     lea     r9, [r8 - 1]
     mov     rax, rcx
@@ -210,10 +314,30 @@ tp_init:
     test    rcx, rcx
     jz      .run_attn
 %endif
+
+    cmp     r12, [rel tp_local_threads]
+    jb      .local_matmul
+    cmp     qword [rel tp_remote_fn], 0
+    jne     .run_remote_matmul
+
+.local_matmul:
     mov     r8, r14
     mov     r9, r15
     call    win64_matmul_range_any
     jmp     .job_done
+
+.run_remote_matmul:
+    sub     rsp, 32
+    mov     ecx, r13d                   ; job_gen
+    mov     rdx, [rel tp_W]             ; tp_W
+    mov     r8,  [rel tp_out]           ; tp_out
+    mov     r9,  [rel tp_K]             ; tp_K
+    mov     [rsp + 32], r14d            ; start_row
+    mov     [rsp + 40], r15d            ; end_row
+    call    [rel tp_remote_fn]
+    add     rsp, 32
+    jmp     .job_done
+
 %if FAST_Q8
 .run_attn:
     mov     rcx, r14
@@ -302,6 +426,20 @@ tp_matmul_q8_0:
 
 .run_main_slice:
     mov     rax, [rel tp_M]
+    cmp     qword [rel tp_K], 0
+    je      .main_uniform
+    cmp     dword [rel tp_use_weights], 0
+    je      .main_uniform
+
+    ; Weighted end_row for tid 0: ((M * tp_split_cum[1]) >> 16) & ~1
+    lea     rdx, [rel tp_split_cum]
+    mov     ecx, [rdx + 4]
+    imul    rax, rcx
+    shr     rax, 16
+    and     rax, -2
+    jmp     .chk_main_zero
+
+.main_uniform:
 %if FAST_Q8
     lea     rax, [rax + rbx - 1]
     xor     edx, edx
@@ -312,6 +450,7 @@ tp_matmul_q8_0:
     div     rbx
     shl     rax, 2
 %endif
+.chk_main_zero:
     test    rax, rax
     jz      .wait_workers
 
@@ -335,6 +474,7 @@ tp_matmul_q8_0:
 %endif
 
 .wait_workers:
+    mov     rbx, [rel tp_n_threads]
     lea     rdi, [rel tp_done_arr]
     mov     rcx, 1
 .wait_tid:
@@ -377,7 +517,9 @@ tp_gqa_attn:
     push    rdi
     push    rsi
     sub     rsp, 40
-    mov     rbx, rax
+    mov     rbx, [rel tp_local_threads]
+    test    rbx, rbx
+    cmovz   rbx, rax
 
     mov     [rel tp_W], rdi
     mov     [rel tp_x], rsi
@@ -406,6 +548,10 @@ alignb 64
 tp_gen:       resd 1
 tp_stop:      resd 1
 tp_n_threads: resq 1
+tp_local_threads: resq 1
+tp_remote_fn:     resq 1
+tp_use_weights:   resd 1
+tp_split_cum:     resd MAX_THREADS + 1
 tp_W:         resq 1
 tp_x:         resq 1
 tp_out:       resq 1

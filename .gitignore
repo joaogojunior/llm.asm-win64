@@ -47,3 +47,9 @@ python
 .vscode/
 .idea/
 .opencode/
+
+# Build directories & temporary artifacts
+build_sse2/
+build_win64/
+*.bak
+

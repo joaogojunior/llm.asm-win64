@@ -27,3 +27,6 @@ mkdir build_win64 2>nul
   build_win64/matmul_win64_2row.obj ^
   -lkernel32 -lsynchronization ^
   -o build_win64/llm_core.dll
+
+copy /Y build_win64\llm_core.dll .\llm_core_draft.dll
+copy /Y build_win64\llm_core.dll .

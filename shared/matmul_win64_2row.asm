@@ -11,6 +11,7 @@ extern matmul_q8_0_range_any
 
 global win64_matmul_range_any
 
+%ifndef SSE2
 section .rodata
 align 32
 w64_one16:  times 16 dw 1
@@ -23,6 +24,10 @@ section .text
 ; win64_matmul_range_any(W rdi, x rsi, out rdx, K rcx, r0 r8, r1 r9)
 ; ----------------------------------------------------------------------------
 win64_matmul_range_any:
+%ifdef SSE2
+    jmp     matmul_q8_0_range_any
+%endif
+
     cmp     qword [rel q8b_n], 0
     jne     .upstream
     lea     rax, [rel g_ctx]
@@ -429,3 +434,4 @@ align 16
     pop     rbp
     pop     rbx
     ret
+%endif

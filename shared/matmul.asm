@@ -264,7 +264,15 @@ quantize_x_q8_0_to:
     vpbroadcastb ymm10, [rel q8_min_i8]
     vpbroadcastb ymm9, [rel q8_one8]
     vpbroadcastw ymm8, [rel q8_one16]
-    lea     r11, [rel q8_xsum]          ; 1-token buffer: only Q4_K reads it, and
+    lea     r11, [rel q8_xsum]
+    lea     rax, [rel q8b_xc]
+    cmp     rsi, rax
+    jb      .xsum_ok
+    sub     rsi, rax
+    lea     r11, [rel q8b_xsum]
+    add     r11, rsi
+    lea     rsi, [rax + rsi]
+.xsum_ok:
 %endif                                  ; Q4 models prefill token by token
 
     xor     eax, eax                    ; b = 0
@@ -1013,6 +1021,9 @@ dequant_row_q4_0:
 ; Per-row results do not depend on the row partitioning.
 ; ----------------------------------------------------------------------------
 matmul_q4_0_range:
+    lea     rsi, [rel q8_xq]
+    lea     r10, [rel q8_xs]
+matmul_q4_0_range_ex:
     push    rbx
     push    rbp
     push    r12
@@ -1020,6 +1031,8 @@ matmul_q4_0_range:
     push    r14
     push    r15
 
+    mov     r11, rsi
+    mov     rbp, r10
     mov     rsi, r9
     sub     rsi, r8                     ; rows_left = r1 - r0
     jle     .exit
@@ -1034,8 +1047,6 @@ matmul_q4_0_range:
     vpbroadcastb ymm14, [rel q4_mask0f]
     vpbroadcastb ymm13, [rel q4_eight]
 %endif
-    lea     r11, [rel q8_xq]
-    lea     rbp, [rel q8_xs]
     mov     r15, rcx                    ; K
     mov     r13, rcx
     and     r13, -128                   ; K_128
@@ -1150,6 +1161,10 @@ align 16
 ; quantize_x_q8_0, and is accumulated in its own register.
 ; ----------------------------------------------------------------------------
 matmul_q4k_range:
+    lea     rsi, [rel q8_xq]
+    lea     r10, [rel q8_xs]
+    lea     r11, [rel q8_xsum]
+matmul_q4k_range_ex:
     push    rbx
     push    rbp
     push    r12
@@ -1157,6 +1172,9 @@ matmul_q4k_range:
     push    r14
     push    r15
 
+    mov     r13, r11
+    mov     r11, rsi
+    mov     rbp, r10
     mov     rsi, r9
     sub     rsi, r8                     ; rows_left
     jle     .exit
@@ -1164,9 +1182,6 @@ matmul_q4k_range:
     lea     rdx, [rdx + r8 * 4]         ; out_ptr
     vpbroadcastw ymm15, [rel q8_one16]
     vpbroadcastb ymm14, [rel q4_mask0f]
-    lea     r11, [rel q8_xq]
-    lea     rbp, [rel q8_xs]
-    lea     r13, [rel q8_xsum]
     mov     r15, rcx                    ; K
     mov     r14, rcx
     shr     r14, 4
@@ -1650,8 +1665,58 @@ q8r_vnni_range:
 ; Thread-pool entry: batched kernel while q8b_n != 0, else the 1-token kernel.
 matmul_q8_0_range_any:
     cmp     qword [rel q8b_n], 0
-    jne     matmul_q8_0_batch_range
-    jmp     matmul_q8_0_range
+    je      matmul_q8_0_range
+    cmp     dword [rel g_wq4], 0
+    je      matmul_q8_0_batch_range
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rdi
+    push    rdx
+    push    rcx
+    push    r8
+    push    r9
+    xor     ebx, ebx
+.q4b_lp:
+    cmp     rbx, [rel q8b_n]
+    jae     .q4b_done
+    mov     rdi, [rsp + 32]
+    mov     rdx, rbx
+    imul    rdx, [rel q8b_out_stride]
+    add     rdx, [rsp + 24]
+    mov     rcx, [rsp + 16]
+    mov     r8,  [rsp + 8]
+    mov     r9,  [rsp]
+    imul    rsi, rbx, Q8B_XQ_STRIDE
+    lea     rax, [rel q8b_xq]
+    add     rsi, rax
+    imul    r10, rbx, Q8B_XS_STRIDE
+    lea     rax, [rel q8b_xs]
+    add     r10, rax
+    imul    r11, rbx, Q8B_XS_STRIDE
+    lea     rax, [rel q8b_xsum]
+    add     r11, rax
+    cmp     dword [rel g_wq4], 2
+    je      .q4b_k
+    call    matmul_q4_0_range_ex
+    jmp     .q4b_nx
+.q4b_k:
+    call    matmul_q4k_range_ex
+.q4b_nx:
+    inc     rbx
+    jmp     .q4b_lp
+.q4b_done:
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
 %else
 matmul_q8_0_range_any:
     jmp     matmul_q8_0_range
@@ -2061,6 +2126,7 @@ alignb 64
 q8b_xs:       resb Q8B_MAX_N * Q8B_XS_STRIDE
 alignb 64
 q8b_xc:       resb Q8B_MAX_N * Q8B_XS_STRIDE    ; per token: -128 * block code sums
+q8b_xsum:     resb Q8B_MAX_N * Q8B_XS_STRIDE    ; per token: +block code sums (Q4_K)
 g_q8vnni:     resd 1                    ; 1: q8r_vnni_range (matmul_set_fp16)
 %endif
 %endif
